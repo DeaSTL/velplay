@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/daemon", "crates/ctl", "crates/ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0.104"
+bytes = "1.12.1"
+dirs = "7.0.0"
+futures = { version = "0.3.34", default-features = false, features = ["std", "alloc"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "fs", "net", "io-util"] }
+toml = "1.2.1"
+velplay-core = { path = "crates/core" }
+vellum = { path = "../vellum", features = ["media"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+let_underscore_future = "deny"
+match_same_arms = "warn"
+redundant_clone = "warn"
+clone_on_ref_ptr = "warn"
+inefficient_to_string = "warn"
+needless_collect = "warn"
+large_futures = "warn"
+disallowed_methods = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package."symphonia-core"]
+opt-level = 3
+
+[profile.release.package."symphonia-bundle-flac"]
+opt-level = 3
+
+[profile.release.package."symphonia-bundle-mp3"]
+opt-level = 3
+
+[profile.release.package."symphonia-codec-aac"]
+opt-level = 3
+
+[profile.release.package."symphonia-codec-vorbis"]
+opt-level = 3
+
+[profile.release.package."symphonia-codec-pcm"]
+opt-level = 3
+
+[profile.release.package."swash"]
+opt-level = 3

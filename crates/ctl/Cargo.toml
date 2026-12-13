@@ -1,0 +1,20 @@
+[package]
+name = "velplay-ctl"
+description = "Lightweight CLI controller for velplayd (zero audio/GUI/TLS/D-Bus dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "velplay"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

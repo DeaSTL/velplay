@@ -1,0 +1,41 @@
+[package]
+name = "velplay-daemon"
+description = "Headless multi-backend music playback, catalog, IPC, and MPRIS daemon for velplay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "velplayd"
+path = "src/main.rs"
+
+[features]
+default = [
+    "backend-subsonic",
+    "backend-local",
+    "backend-jellyfin",
+    "backend-plex",
+    "backend-radio",
+    "backend-ytmusic",
+]
+backend-subsonic = ["velplay-core/backend-subsonic"]
+backend-local = ["velplay-core/backend-local"]
+backend-jellyfin = ["velplay-core/backend-jellyfin"]
+backend-plex = ["velplay-core/backend-plex"]
+backend-radio = ["velplay-core/backend-radio"]
+backend-ytmusic = ["velplay-core/backend-ytmusic"]
+
+[dependencies]
+anyhow.workspace = true
+futures.workspace = true
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
+serde_json.workspace = true
+velplay-core = { workspace = true, default-features = false }
+tokio.workspace = true
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
+
+[lints]
+workspace = true

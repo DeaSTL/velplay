@@ -1,0 +1,27 @@
+# Optional. Copy to ~/.config/velplay/config.toml.
+# Anything left out is filled in on the login screen, which can also
+# remember your password in the system keyring.
+
+server = "https://music.example.com"
+username = "you"
+
+# Either a password command (keeps the secret out of this file)...
+password_command = "pass show navidrome"
+
+# ...or a plain password. If you use this, `chmod 600` the config file.
+# password = "hunter2"
+
+# Built-in theme: "monolith" (default), "atelier", "espresso", or "paper".
+# Switching themes in the window overrides this and is remembered automatically.
+# theme = "monolith"
+
+# Optional per-zone surface opacity (0.0..=1.0). Editable live via `:opacity`.
+# [opacity]
+# content = 0.82
+# rail = 0.90
+# secondary = 0.88
+# header = 0.92
+# bar = 0.94
+# overlays = 0.95
+# scrim = 0.85
+# unfocused = 1.00
