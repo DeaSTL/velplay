@@ -63,6 +63,11 @@ const MAX_COVER_REQS_PER_FRAME: usize = 12;
 const DRAG_SEND_INTERVAL: Duration = Duration::from_millis(80);
 const HOVER_WARM_DELAY: Duration = Duration::from_millis(350);
 const HOVER_WARMED_CAP: usize = 64;
+const SHIMMER_PRIM_BUDGET: usize = 6800;
+const COVER_DISSOLVE_SECS: f32 = 0.32;
+const MAX_COVER_REVEAL_CACHE: usize = 512;
+const FRONTIER_GLYPHS: [char; 8] = ['#', '%', '/', '+', '=', ':', '>', '▓'];
+const TRAIL_GLYPHS: [char; 3] = ['░', '·', '-'];
 const BLOCK_EIGHTHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const ASCII_LEVELS: [char; 8] = ['.', ':', '-', '=', '+', '*', '#', '%'];
 
@@ -827,18 +832,28 @@ pub struct UiState {
     display_position: f64,
     drag_mode: DragMode,
     drag_last_sent: Instant,
+    last_playing_song_id: Option<String>,
+    playbar_handshake_at: Option<Instant>,
+    seek_buffer_until: Option<Instant>,
 
     // Real-time ASCII audio deck (stereo VU + peak hold + 8-band spectrum)
     pub meter: AudioMeterState,
 
-    // Animations (Braille throbber @ 95ms, Real-time audio @ 40ms)
+    // Animations (Braille throbber @ 95ms, Real-time audio @ 40ms, Terminal ASCII shimmer @ 33ms)
     boot_time: Instant,
     now: Instant,
     anim_tick: u64,
     last_throb_step: Instant,
     visible_throbbers: usize,
-    anim_phase: f32,
+    visible_shimmers: usize,
+    shimmer_phase: f32,
     has_visible_eq: bool,
+    page_switch_at: Instant,
+    page_switch_pending: bool,
+    toggle_flash: HashMap<&'static str, Instant>,
+    seen_items: HashMap<u64, Instant>,
+    cover_revealed_at: HashMap<String, Instant>,
+    cover_was_loading: HashSet<String>,
 
     // Library caches
     pub home: Home,
@@ -995,14 +1010,24 @@ impl UiState {
             display_position: 0.0,
             drag_mode: DragMode::None,
             drag_last_sent: now,
+            last_playing_song_id: None,
+            playbar_handshake_at: None,
+            seek_buffer_until: None,
             meter: AudioMeterState::new(now),
             boot_time: now,
             now,
             anim_tick: 0,
             last_throb_step: now,
             visible_throbbers: 0,
-            anim_phase: 0.0,
+            visible_shimmers: 0,
+            shimmer_phase: 0.0,
             has_visible_eq: false,
+            page_switch_at: now,
+            page_switch_pending: false,
+            toggle_flash: HashMap::with_capacity(8),
+            seen_items: HashMap::with_capacity(128),
+            cover_revealed_at: HashMap::with_capacity(128),
+            cover_was_loading: HashSet::with_capacity(64),
             home: Home::default(),
             home_loaded: false,
             home_explore_albums: Vec::new(),
@@ -1619,6 +1644,7 @@ impl UiState {
             self.nav_history.retain(|p| Self::page_supported(p, caps));
             self.scroll_y = 0.0;
             self.selected_idx = 0;
+            self.reset_page_reveal();
             if fetch && self.connected {
                 self.fetch_current_page(false);
             }
@@ -1675,6 +1701,7 @@ impl UiState {
         self.hover_warm_since = None;
         self.hover_warm_sent = false;
         self.hover_warmed_ids.clear();
+        self.reset_page_reveal();
     }
 
     pub fn set_opacity(&mut self, opacity: OpacityConfig) {
@@ -1905,18 +1932,22 @@ impl UiState {
                 );
             }
             "shuffle" => {
+                self.trigger_toggle_flash("shuf");
                 self.pending_actions.push(UiAction::Shuffle);
                 self.show_cmdbar_echo("SHUF", "Toggled shuffle", false);
             }
             "repeat" => {
+                self.trigger_toggle_flash("rep");
                 self.pending_actions.push(UiAction::Repeat);
                 self.show_cmdbar_echo("REP", "Cycled repeat mode", false);
             }
             "mute" => {
+                self.trigger_toggle_flash("mute");
                 self.pending_actions.push(UiAction::Mute);
                 self.show_cmdbar_echo("MUTE", "Toggled mute", false);
             }
             "mix" => {
+                self.trigger_toggle_flash("mix");
                 self.pending_actions.push(UiAction::ToggleMix);
                 self.show_cmdbar_echo("MIX", "Toggled radio mix", false);
             }
@@ -2051,7 +2082,9 @@ impl UiState {
     }
 
     pub fn desired_anim_ms(&self) -> u64 {
-        if self.is_playing() {
+        if self.visible_shimmers > 0 {
+            33
+        } else if self.is_playing() {
             40
         } else if self.visible_throbbers > 0 {
             95
@@ -2061,7 +2094,8 @@ impl UiState {
     }
 
     pub fn has_active_animation(&self) -> bool {
-        self.is_playing() || self.visible_throbbers > 0
+        self.desired_anim_ms() > 0
+            && (self.visible_shimmers > 0 || self.visible_throbbers > 0 || self.is_playing())
     }
 
     pub fn hover_warm_remaining_ms(&self, now: Instant) -> Option<u64> {
@@ -2153,10 +2187,108 @@ impl UiState {
         self.dirty = true;
     }
 
+    fn reset_page_reveal(&mut self) {
+        self.seen_items.clear();
+        self.page_switch_at = self.event_now();
+        self.page_switch_pending = true;
+        let playbar_cid = self
+            .status
+            .song
+            .as_ref()
+            .and_then(|s| s.cover_art.as_deref());
+        self.cover_revealed_at
+            .retain(|k, _| Some(k.as_str()) == playbar_cid);
+    }
+
+    fn trigger_toggle_flash(&mut self, key: &'static str) {
+        if !self.bench_mode {
+            self.toggle_flash.insert(key, self.event_now());
+        }
+    }
+
+    fn toggle_flash_alpha(&mut self, key: &'static str) -> f32 {
+        if self.bench_mode {
+            return 0.0;
+        }
+        let Some(&started) = self.toggle_flash.get(key) else {
+            return 0.0;
+        };
+        let elapsed = self.now.saturating_duration_since(started).as_secs_f32();
+        let alpha = (1.0 - elapsed / 0.14).clamp(0.0, 1.0);
+        if alpha > 0.0 {
+            self.visible_shimmers += 1;
+        } else {
+            self.toggle_flash.remove(key);
+        }
+        alpha
+    }
+
+    fn draw_toggle_flash_ring(
+        &mut self,
+        dl: &mut DrawList,
+        pal: &Palette,
+        rect: [f32; 4],
+        radius: f32,
+        key: &'static str,
+        s: f32,
+    ) {
+        let alpha = self.toggle_flash_alpha(key);
+        if alpha > 0.0 {
+            let pad = (1.0 - alpha) * 3.0 * s;
+            dl.rect_bordered(
+                rect[0] - pad,
+                rect[1] - pad,
+                rect[2] + pad * 2.0,
+                rect[3] + pad * 2.0,
+                radius + pad * 0.5,
+                0,
+                1.5 * s,
+                to_u32(with_alpha(pal.acc, alpha * 0.85)),
+            );
+        }
+    }
+
     fn toggle_ascii_mode(&mut self) {
         self.meter.mode = self.meter.mode.toggle();
+        self.trigger_toggle_flash("ascii");
         self.show_toast("ASCII", self.meter.mode.label());
         self.dirty = true;
+    }
+
+    fn item_reveal_progress(&mut self, key: u64, stagger_idx: usize, duration_secs: f32) -> f32 {
+        if self.bench_mode {
+            return 1.0;
+        }
+        let start = *self.seen_items.entry(key).or_insert_with(|| {
+            let delay_ms = ((stagger_idx as u64) * 20).min(140);
+            self.now + Duration::from_millis(delay_ms)
+        });
+        if self.now < start {
+            self.visible_shimmers += 1;
+            return 0.0;
+        }
+        let elapsed = self.now.saturating_duration_since(start).as_secs_f32();
+        let p = (elapsed / duration_secs.max(0.01)).clamp(0.0, 1.0);
+        if p < 1.0 {
+            self.visible_shimmers += 1;
+        }
+        p
+    }
+
+    fn next_item_reveal(
+        &mut self,
+        key: u64,
+        new_stagger: &mut usize,
+        duration_secs: f32,
+    ) -> f32 {
+        let stagger = if !self.seen_items.contains_key(&key) {
+            let idx = *new_stagger;
+            *new_stagger += 1;
+            idx
+        } else {
+            0
+        };
+        self.item_reveal_progress(key, stagger, duration_secs)
     }
 
     pub fn cursor_shape(&self) -> CursorShape {
@@ -2493,6 +2625,7 @@ impl UiState {
             error: None,
         };
         self.display_position = 94.0;
+        self.last_playing_song_id = Some(songs[2].id.clone());
         self.meter.apply_sample(
             188,
             166,
@@ -2560,6 +2693,16 @@ impl UiState {
                 let queue_stale = st.length != self.queue_songs.len()
                     || st.index != self.queue_index
                     || prev_id != new_id;
+
+                if new_id != self.last_playing_song_id {
+                    self.last_playing_song_id = new_id.clone();
+                    if new_id.is_some() && !self.bench_mode {
+                        self.playbar_handshake_at = Some(self.event_now());
+                        if let Some(cid) = st.song.as_ref().and_then(|s| s.cover_art.as_deref()) {
+                            self.cover_revealed_at.remove(cid);
+                        }
+                    }
+                }
 
                 if let (Some(atlas), Some(cover_path), Some(song)) =
                     (covers, st.cover.as_ref(), st.song.as_ref())
@@ -3068,7 +3211,7 @@ impl UiState {
                 if self.active_layer() == InputLayer::Base && self.drag_mode == DragMode::Scrub {
                     let sec = self.display_position;
                     self.pending_actions.push(UiAction::Seek(sec));
-                    self.show_seek_toast(sec);
+                    self.mark_seek_buffer(sec);
                 }
                 self.drag_mode = DragMode::None;
                 self.dirty = true;
@@ -3244,6 +3387,7 @@ impl UiState {
                     self.albums_more = false;
                     self.albums_fetch_offset = 0;
                     self.scroll_y = 0.0;
+                    self.reset_page_reveal();
                     self.fetch_albums(false);
                 }
             }
@@ -3259,6 +3403,7 @@ impl UiState {
                             self.home_explore_more = true;
                             self.home_explore_loading = false;
                             self.home_explore_gen = self.home_explore_gen.wrapping_add(1);
+                            self.reset_page_reveal();
                             if self.connected && !self.bench_mode && self.home_loaded {
                                 self.home_explore_loading = true;
                                 self.pending_albums.push_back(
@@ -3282,6 +3427,7 @@ impl UiState {
                             self.albums_fetch_offset = 0;
                             self.scroll_y = 0.0;
                             self.selected_idx = 0;
+                            self.reset_page_reveal();
                             self.fetch_albums(false);
                         }
                     }
@@ -3290,6 +3436,7 @@ impl UiState {
                             self.artists_source_filter = next_source;
                             self.scroll_y = 0.0;
                             self.selected_idx = 0;
+                            self.reset_page_reveal();
                         }
                     }
                     SourceFilterSeam::Starred => {
@@ -3297,6 +3444,7 @@ impl UiState {
                             self.starred_source_filter = next_source;
                             self.scroll_y = 0.0;
                             self.selected_idx = 0;
+                            self.reset_page_reveal();
                         }
                     }
                     SourceFilterSeam::Playlists => {
@@ -3304,6 +3452,7 @@ impl UiState {
                             self.playlists_source_filter = next_source;
                             self.scroll_y = 0.0;
                             self.selected_idx = 0;
+                            self.reset_page_reveal();
                         }
                     }
                     SourceFilterSeam::Radio => {
@@ -3311,6 +3460,7 @@ impl UiState {
                             self.radio_source_filter = next_source;
                             self.scroll_y = 0.0;
                             self.selected_idx = 0;
+                            self.reset_page_reveal();
                         }
                     }
                     SourceFilterSeam::Search => {
@@ -3327,6 +3477,7 @@ impl UiState {
                                 self.submit_search(q);
                             } else {
                                 self.search_gen = self.search_gen.wrapping_add(1);
+                                self.reset_page_reveal();
                             }
                         }
                     }
@@ -3434,6 +3585,7 @@ impl UiState {
                 if !self.active_caps().similar_mix {
                     return;
                 }
+                self.trigger_toggle_flash("mix");
                 self.pending_actions.push(UiAction::ToggleMix);
                 self.show_toast(
                     "MIX",
@@ -3474,12 +3626,15 @@ impl UiState {
             HitTarget::PlayPrev => self.pending_actions.push(UiAction::Prev),
             HitTarget::PlayNext => self.pending_actions.push(UiAction::Next),
             HitTarget::PlayShuffle => {
+                self.trigger_toggle_flash("shuf");
                 self.pending_actions.push(UiAction::Shuffle);
             }
             HitTarget::PlayRepeat => {
+                self.trigger_toggle_flash("rep");
                 self.pending_actions.push(UiAction::Repeat);
             }
             HitTarget::PlayMute => {
+                self.trigger_toggle_flash("mute");
                 self.pending_actions.push(UiAction::Mute);
             }
             HitTarget::PlayStarCurrent => self.star_current_song(),
@@ -3775,12 +3930,15 @@ impl UiState {
                 self.star_current_song();
             }
             KEY_M => {
+                self.trigger_toggle_flash("mute");
                 self.pending_actions.push(UiAction::Mute);
             }
             KEY_R => {
+                self.trigger_toggle_flash("rep");
                 self.pending_actions.push(UiAction::Repeat);
             }
             KEY_Z => {
+                self.trigger_toggle_flash("shuf");
                 self.pending_actions.push(UiAction::Shuffle);
             }
             KEY_LEFT if ctrl => {
@@ -3801,7 +3959,7 @@ impl UiState {
                 self.status.position = target;
                 self.last_status_time = Instant::now();
                 self.pending_actions.push(UiAction::Seek(target));
-                self.show_seek_toast(target);
+                self.mark_seek_buffer(target);
             }
             KEY_RIGHT => {
                 let dur = self.effective_duration() as f64;
@@ -3813,7 +3971,7 @@ impl UiState {
                 self.status.position = target;
                 self.last_status_time = Instant::now();
                 self.pending_actions.push(UiAction::Seek(target));
-                self.show_seek_toast(target);
+                self.mark_seek_buffer(target);
             }
             KEY_EQUAL | KEY_KPPLUS => {
                 self.status.volume = self.status.volume.saturating_add(5).min(100);
@@ -4054,6 +4212,7 @@ impl UiState {
         self.page = next;
         self.scroll_y = 0.0;
         self.selected_idx = 0;
+        self.reset_page_reveal();
         self.fetch_current_page(false);
         self.dirty = true;
     }
@@ -4063,6 +4222,7 @@ impl UiState {
         self.page = Page::AlbumDetail(id.clone());
         self.scroll_y = 0.0;
         self.selected_idx = 0;
+        self.reset_page_reveal();
         if self.album_detail.as_ref().is_none_or(|d| d.album.id != id) {
             self.album_detail = None;
         }
@@ -4075,6 +4235,7 @@ impl UiState {
         self.page = Page::ArtistDetail(id.clone());
         self.scroll_y = 0.0;
         self.selected_idx = 0;
+        self.reset_page_reveal();
         if self.artist_detail.as_ref().is_none_or(|d| d.artist.id != id) {
             self.artist_detail = None;
         }
@@ -4090,6 +4251,7 @@ impl UiState {
         };
         self.scroll_y = 0.0;
         self.selected_idx = 0;
+        self.reset_page_reveal();
         if self.playlist_detail_id.as_deref() != Some(id.as_str()) {
             self.playlist_detail_songs.clear();
         }
@@ -4117,6 +4279,7 @@ impl UiState {
         self.search_song_offset = 0;
         self.scroll_y = 0.0;
         self.selected_idx = 0;
+        self.reset_page_reveal();
         self.pending_found.push_back(FoundTarget::SearchInitial {
             epoch: self.search_gen,
             artist_req: SEARCH_ARTIST_PAGE,
@@ -4141,6 +4304,7 @@ impl UiState {
             self.page = prev;
             self.scroll_y = 0.0;
             self.selected_idx = 0;
+            self.reset_page_reveal();
             self.dirty = true;
         }
     }
@@ -4237,6 +4401,7 @@ impl UiState {
             }
             let id = song.id.clone();
             let on = !song.starred;
+            self.trigger_toggle_flash("star");
             self.apply_local_star("song", &id, on);
             self.pending_actions
                 .push(UiAction::Star { kind: "song", id, on });
@@ -4289,7 +4454,10 @@ impl UiState {
         self.dirty = true;
     }
 
-    fn show_seek_toast(&mut self, sec: f64) {
+    fn mark_seek_buffer(&mut self, sec: f64) {
+        if !self.bench_mode {
+            self.seek_buffer_until = Some(self.event_now() + Duration::from_millis(550));
+        }
         self.show_toast("SEEK", &format_clock_padded(sec.max(0.0) as u64));
     }
 
@@ -4307,7 +4475,7 @@ impl UiState {
         if force_send || self.drag_last_sent.elapsed() >= DRAG_SEND_INTERVAL {
             self.drag_last_sent = Instant::now();
             self.pending_actions.push(UiAction::Seek(sec));
-            self.show_seek_toast(sec);
+            self.mark_seek_buffer(sec);
         }
     }
 
@@ -4670,6 +4838,7 @@ impl UiState {
             }
             PaletteAction::ToggleMix => {
                 if self.active_caps().similar_mix {
+                    self.trigger_toggle_flash("mix");
                     self.pending_actions.push(UiAction::ToggleMix);
                     self.show_toast(
                         "MIX",
@@ -4682,14 +4851,17 @@ impl UiState {
                 }
             }
             PaletteAction::Shuffle => {
+                self.trigger_toggle_flash("shuf");
                 self.pending_actions.push(UiAction::Shuffle);
                 self.show_toast("SHUF", "Queue shuffled");
             }
             PaletteAction::Repeat => {
+                self.trigger_toggle_flash("rep");
                 self.pending_actions.push(UiAction::Repeat);
                 self.show_toast("REP", "Repeat cycled");
             }
             PaletteAction::Mute => {
+                self.trigger_toggle_flash("mute");
                 self.pending_actions.push(UiAction::Mute);
                 self.show_toast("MUTE", if self.status.muted { "Unmuted" } else { "Muted" });
             }
@@ -5272,13 +5444,18 @@ impl UiState {
         let pal = self.palette();
 
         self.now = now;
-        self.anim_phase = now.saturating_duration_since(self.boot_time).as_secs_f32();
+        if self.page_switch_pending {
+            self.page_switch_at = now;
+            self.page_switch_pending = false;
+        }
+        self.shimmer_phase = now.saturating_duration_since(self.boot_time).as_secs_f32();
         dl.begin(w, h);
         self.hit_regions.clear();
         self.frame_hover_songs = None;
         self.main_scrollbar = None;
         self.queue_scrollbar = None;
         self.visible_throbbers = 0;
+        self.visible_shimmers = 0;
         self.has_visible_eq = false;
         if let Some((_, _, created)) = &self.toast
             && self.now.saturating_duration_since(*created) >= Duration::from_millis(2400)
@@ -6196,6 +6373,36 @@ impl UiState {
             self.push_hit(sb.hit_rect, HitTarget::MainScrollbar);
         }
 
+        // #5 Header Scanline Sweep on page switch / search (0..180ms)
+        if !self.bench_mode {
+            let t = self
+                .now
+                .saturating_duration_since(self.page_switch_at)
+                .as_secs_f32()
+                / 0.18;
+            if t < 1.0 {
+                let sweep_w = (mw * t).max(1.0);
+                dl.rect(
+                    mx,
+                    my,
+                    sweep_w,
+                    1.5 * s,
+                    0.0,
+                    to_u32(with_alpha(pal.acc, 0.32 * (1.0 - t * 0.6))),
+                );
+                let tip_w = (56.0 * s).min(sweep_w);
+                dl.rect(
+                    mx + sweep_w - tip_w,
+                    my,
+                    tip_w,
+                    2.0 * s,
+                    0.0,
+                    to_u32(with_alpha(pal.acc, 0.92 * (1.0 - t * 0.4))),
+                );
+                self.visible_shimmers += 1;
+            }
+        }
+
         dl.pop_clip();
     }
 
@@ -6304,7 +6511,7 @@ impl UiState {
             && !self.home_explore_loading
         {
             if self.connected && !self.bench_mode && !self.home_loaded {
-                return self.draw_page_loading(
+                return self.draw_skeleton_album_grid(
                     text,
                     dl,
                     pal,
@@ -6312,7 +6519,7 @@ impl UiState {
                     y,
                     w,
                     s,
-                    "Loading home...",
+                    "fetching home shelves...",
                 );
             }
             let msg = if !self.connected {
@@ -6440,7 +6647,7 @@ impl UiState {
 
         if artists.is_empty() {
             if self.connected && !self.bench_mode && !self.artists_loaded {
-                return self.draw_page_loading(text, dl, pal, x, y, w, s, "Loading artists...");
+                return self.draw_skeleton_list(text, dl, pal, x, y, w, s, "fetching artists...", 8);
             }
             let msg = if artist_filter.is_some() {
                 "No artists from this provider."
@@ -6454,15 +6661,31 @@ impl UiState {
         let row_h = 50.0 * s;
         let view_top = self.main_rect[1];
         let view_bot = view_top + self.main_rect[3];
+        let phase = self.shimmer_phase;
+        let mut new_stagger = 0usize;
 
         for (i, artist) in artists.iter().enumerate() {
             let ry = y + i as f32 * row_h;
             if ry + row_h >= view_top - 48.0 * s && ry <= view_bot + 48.0 * s {
                 let rr = [x, ry + 2.0 * s, w, row_h - 4.0 * s];
+                let key = hash_key("artist", &artist.id);
+                let p = self.next_item_reveal(key, &mut new_stagger, 0.24);
                 let is_sel = i == self.selected_idx;
                 let is_hov = self.is_hovered_clipped(rr, self.main_rect);
                 if is_sel {
                     dl.rect_bordered(rr[0], rr[1], rr[2], rr[3], 8.0 * s, sel, 1.0 * s, acc);
+                } else if p < 1.0 {
+                    let pulse_bdr = to_u32(with_alpha(pal.acc, (1.0 - p) * 0.42));
+                    dl.rect_bordered(
+                        rr[0],
+                        rr[1],
+                        rr[2],
+                        rr[3],
+                        8.0 * s,
+                        if is_hov { hov } else { 0 },
+                        1.0 * s,
+                        pulse_bdr,
+                    );
                 } else if is_hov {
                     dl.rect(rr[0], rr[1], rr[2], rr[3], 8.0 * s, hov);
                 }
@@ -6500,7 +6723,8 @@ impl UiState {
                     0.0
                 };
 
-                text.draw_line(
+                draw_shimmer_line(
+                    text,
                     dl,
                     FontFace::UiSemiBold,
                     14.0 * s,
@@ -6508,6 +6732,10 @@ impl UiState {
                     rr[1] + 28.0 * s,
                     (w - 190.0 * s - badge_reserve).max(60.0 * s),
                     fg,
+                    pal,
+                    key,
+                    phase,
+                    p,
                     &artist.name,
                 );
                 let count_s = if artist.album_count == 1 {
@@ -6515,7 +6743,8 @@ impl UiState {
                 } else {
                     format!("{} albums", artist.album_count)
                 };
-                text.draw_line(
+                draw_shimmer_line(
+                    text,
                     dl,
                     FontFace::Mono,
                     11.5 * s,
@@ -6523,6 +6752,10 @@ impl UiState {
                     rr[1] + 28.0 * s,
                     90.0 * s,
                     mut_fg,
+                    pal,
+                    key ^ 0x55AA,
+                    phase,
+                    p,
                     &count_s,
                 );
                 if self.item_caps(artist.source.as_deref()).starred && artist.starred {
@@ -6626,7 +6859,7 @@ impl UiState {
         let albums = self.albums.clone();
         if albums.is_empty() {
             if self.connected && !self.bench_mode && (self.albums_loading || !self.albums_loaded) {
-                return self.draw_page_loading(
+                return self.draw_skeleton_album_grid(
                     text,
                     dl,
                     pal,
@@ -6634,7 +6867,7 @@ impl UiState {
                     y,
                     w,
                     s,
-                    "Loading albums...",
+                    "fetching albums...",
                 );
             }
             self.draw_empty_state(text, dl, pal, x, y, w, s, "No albums found.");
@@ -6741,7 +6974,7 @@ impl UiState {
 
         if songs.is_empty() {
             if self.connected && !self.bench_mode && !self.starred_loaded {
-                return self.draw_page_loading(
+                return self.draw_skeleton_list(
                     text,
                     dl,
                     pal,
@@ -6749,7 +6982,8 @@ impl UiState {
                     y,
                     w,
                     s,
-                    "Loading starred tracks...",
+                    "fetching starred tracks...",
+                    8,
                 );
             }
             let msg = if starred_filter.is_some() {
@@ -6832,7 +7066,7 @@ impl UiState {
             .collect();
         if stations.is_empty() {
             if self.connected && !self.bench_mode && !self.stations_loaded {
-                return self.draw_page_loading(
+                return self.draw_skeleton_list(
                     text,
                     dl,
                     pal,
@@ -6840,7 +7074,8 @@ impl UiState {
                     y,
                     w,
                     s,
-                    "Loading radio stations...",
+                    "fetching radio stations...",
+                    8,
                 );
             }
             let radio_empty = if radio_filter.is_some() {
@@ -6856,16 +7091,26 @@ impl UiState {
         let row_h = 66.0 * s;
         let view_top = self.main_rect[1];
         let view_bot = view_top + self.main_rect[3];
+        let phase = self.shimmer_phase;
+        let mut new_stagger = 0usize;
         for (i, st) in stations.iter().enumerate() {
             let ry = y + i as f32 * row_h;
             if ry + row_h < view_top - 48.0 * s || ry > view_bot + 48.0 * s {
                 continue;
             }
             let rr = [x, ry, w, 58.0 * s];
+            let key = hash_key("radio", &st.id);
+            let p = self.next_item_reveal(key, &mut new_stagger, 0.24);
             let is_live = live_name.as_deref() == Some(st.name.as_str());
             let is_sel = i == self.selected_idx;
             let is_hov = self.is_hovered_clipped(rr, self.main_rect);
-            let border_col = if is_live || is_sel { acc } else { bdr };
+            let border_col = if is_live || is_sel {
+                acc
+            } else if p < 1.0 {
+                to_u32(mix_rgba(pal.bdr, pal.acc, (1.0 - p) * 0.45))
+            } else {
+                bdr
+            };
             dl.rect_bordered(
                 rr[0],
                 rr[1],
@@ -6925,7 +7170,8 @@ impl UiState {
                 rr[0] + w - 88.0 * s
             };
             let text_max_w = (text_right - (rr[0] + 62.0 * s)).max(60.0 * s);
-            text.draw_line(
+            draw_shimmer_line(
+                text,
                 dl,
                 FontFace::UiSemiBold,
                 14.5 * s,
@@ -6933,9 +7179,15 @@ impl UiState {
                 rr[1] + 26.0 * s,
                 text_max_w,
                 if is_live { acc } else { fg },
+                pal,
+                key,
+                phase,
+                p,
                 &st.name,
             );
-            text.draw_line(
+            let sub_p = ((p - 0.10) / 0.90).clamp(0.0, 1.0);
+            draw_shimmer_line(
+                text,
                 dl,
                 FontFace::Mono,
                 11.0 * s,
@@ -6943,6 +7195,10 @@ impl UiState {
                 rr[1] + 45.0 * s,
                 text_max_w,
                 mut_fg,
+                pal,
+                key ^ 0x33CC,
+                phase,
+                sub_p,
                 &st.stream_url,
             );
             if is_live {
@@ -7012,7 +7268,7 @@ impl UiState {
 
         if playlists.is_empty() {
             if self.connected && !self.bench_mode && !self.playlists_loaded {
-                return self.draw_page_loading(
+                return self.draw_skeleton_list(
                     text,
                     dl,
                     pal,
@@ -7020,7 +7276,8 @@ impl UiState {
                     y,
                     w,
                     s,
-                    "Loading playlists...",
+                    "fetching playlists...",
+                    8,
                 );
             }
             let msg = if pl_filter.is_some() {
@@ -7035,15 +7292,25 @@ impl UiState {
         let row_h = 60.0 * s;
         let view_top = self.main_rect[1];
         let view_bot = view_top + self.main_rect[3];
+        let phase = self.shimmer_phase;
+        let mut new_stagger = 0usize;
         for (i, pl) in playlists.iter().enumerate() {
             let ry = y + i as f32 * row_h;
             if ry + row_h < view_top - 48.0 * s || ry > view_bot + 48.0 * s {
                 continue;
             }
             let rr = [x, ry, w, 52.0 * s];
+            let key = hash_key("playlist", &pl.id);
+            let p = self.next_item_reveal(key, &mut new_stagger, 0.24);
             let is_sel = i == self.selected_idx;
             let is_hov = self.is_hovered_clipped(rr, self.main_rect);
-            let border_col = if is_sel { acc } else { bdr };
+            let border_col = if is_sel {
+                acc
+            } else if p < 1.0 {
+                to_u32(mix_rgba(pal.bdr, pal.acc, (1.0 - p) * 0.45))
+            } else {
+                bdr
+            };
             dl.rect_bordered(
                 rr[0],
                 rr[1],
@@ -7093,7 +7360,8 @@ impl UiState {
             } else {
                 0.0
             };
-            text.draw_line(
+            draw_shimmer_line(
+                text,
                 dl,
                 FontFace::UiSemiBold,
                 14.5 * s,
@@ -7101,10 +7369,15 @@ impl UiState {
                 rr[1] + 31.0 * s,
                 (w - 180.0 * s - badge_reserve).max(60.0 * s),
                 fg,
+                pal,
+                key,
+                phase,
+                p,
                 &pl.name,
             );
             let cnt = format!("{} tracks", pl.song_count);
-            text.draw_line(
+            draw_shimmer_line(
+                text,
                 dl,
                 FontFace::Mono,
                 11.5 * s,
@@ -7112,6 +7385,10 @@ impl UiState {
                 rr[1] + 31.0 * s,
                 96.0 * s,
                 mut_fg,
+                pal,
+                key ^ 0x6699,
+                phase,
+                p,
                 &cnt,
             );
             self.push_clipped_hit(
@@ -7183,7 +7460,7 @@ impl UiState {
                 self.draw_pill_button(text, dl, pal, x, y, Some(Icon::Back), "Back", false, s);
             self.push_clipped_hit(back_r, self.main_rect, HitTarget::GoBack);
             y += 42.0 * s;
-            return self.draw_page_loading(text, dl, pal, x, y, w, s, "Loading album...");
+            return self.draw_skeleton_detail(text, dl, pal, x, y, w, s, "fetching album...", false);
         };
 
         let art_sz = 164.0 * s;
@@ -7224,6 +7501,10 @@ impl UiState {
 
         let info_x = x + art_sz + 24.0 * s;
         let info_w = (w - art_sz - 24.0 * s).max(120.0 * s);
+        let hero_key = hash_key("album-hero", &detail.album.id);
+        let hero_p = self.item_reveal_progress(hero_key, 0, 0.26);
+        let hero_sub_p = ((hero_p - 0.12) / 0.88).clamp(0.0, 1.0);
+        let phase = self.shimmer_phase;
         let eyebrow_w = text.draw_line(
             dl,
             FontFace::Mono,
@@ -7254,7 +7535,8 @@ impl UiState {
                 );
             }
         }
-        text.draw_line(
+        draw_shimmer_line(
+            text,
             dl,
             FontFace::Display,
             26.0 * s,
@@ -7262,11 +7544,16 @@ impl UiState {
             y + 56.0 * s,
             info_w,
             fg,
+            pal,
+            hero_key,
+            phase,
+            hero_p,
             &detail.album.name,
         );
 
         // Clickable artist name
-        let artist_w = text.draw_line(
+        let artist_w = draw_shimmer_line(
+            text,
             dl,
             FontFace::UiSemiBold,
             15.0 * s,
@@ -7274,6 +7561,10 @@ impl UiState {
             y + 84.0 * s,
             info_w,
             mut_fg,
+            pal,
+            hero_key ^ 0x1122,
+            phase,
+            hero_sub_p,
             &detail.album.artist,
         );
         if let Some(ar_id) = &detail.album.artist_id {
@@ -7296,7 +7587,8 @@ impl UiState {
             detail.songs.len(),
             format_clock(total_dur)
         );
-        let meta_w = text.draw_line(
+        let meta_w = draw_shimmer_line(
+            text,
             dl,
             FontFace::Mono,
             11.5 * s,
@@ -7304,6 +7596,10 @@ impl UiState {
             y + 108.0 * s,
             info_w,
             mut_fg,
+            pal,
+            hero_key ^ 0x3344,
+            phase,
+            hero_sub_p,
             &meta,
         );
         if let Some(badge) = detail.songs.first().and_then(format_song_codec_badge) {
@@ -7462,7 +7758,7 @@ impl UiState {
                 self.draw_pill_button(text, dl, pal, x, y, Some(Icon::Back), "Back", false, s);
             self.push_clipped_hit(back_r, self.main_rect, HitTarget::GoBack);
             y += 42.0 * s;
-            return self.draw_page_loading(text, dl, pal, x, y, w, s, "Loading artist...");
+            return self.draw_skeleton_detail(text, dl, pal, x, y, w, s, "fetching artist...", true);
         };
 
         let av_sz = 112.0 * s;
@@ -7492,6 +7788,10 @@ impl UiState {
 
         let info_x = x + av_sz + 22.0 * s;
         let info_w = (w - av_sz - 22.0 * s).max(120.0 * s);
+        let hero_key = hash_key("artist-hero", &detail.artist.id);
+        let hero_p = self.item_reveal_progress(hero_key, 0, 0.26);
+        let hero_sub_p = ((hero_p - 0.12) / 0.88).clamp(0.0, 1.0);
+        let phase = self.shimmer_phase;
         let eyebrow_w = text.draw_line(
             dl,
             FontFace::Mono,
@@ -7522,7 +7822,8 @@ impl UiState {
                 );
             }
         }
-        text.draw_line(
+        draw_shimmer_line(
+            text,
             dl,
             FontFace::Display,
             28.0 * s,
@@ -7530,11 +7831,16 @@ impl UiState {
             y + 52.0 * s,
             info_w,
             fg,
+            pal,
+            hero_key,
+            phase,
+            hero_p,
             &detail.artist.name,
         );
         if let Some(bio) = &detail.about {
             let clean: String = bio.split_whitespace().collect::<Vec<_>>().join(" ");
-            text.draw_line(
+            draw_shimmer_line(
+                text,
                 dl,
                 FontFace::UiRegular,
                 12.5 * s,
@@ -7542,6 +7848,10 @@ impl UiState {
                 y + 76.0 * s,
                 info_w,
                 mut_fg,
+                pal,
+                hero_key ^ 0x2244,
+                phase,
+                hero_sub_p,
                 &clean,
             );
         }
@@ -7647,6 +7957,10 @@ impl UiState {
         self.push_clipped_hit(back_r, self.main_rect, HitTarget::GoBack);
         y += 42.0 * s;
 
+        let hero_key = hash_key("playlist-hero", id);
+        let hero_p = self.item_reveal_progress(hero_key, 0, 0.26);
+        let hero_sub_p = ((hero_p - 0.12) / 0.88).clamp(0.0, 1.0);
+        let phase = self.shimmer_phase;
         let pl_source = self
             .playlists
             .iter()
@@ -7687,7 +8001,8 @@ impl UiState {
                 );
             }
         }
-        text.draw_line(
+        draw_shimmer_line(
+            text,
             dl,
             FontFace::Display,
             28.0 * s,
@@ -7695,12 +8010,17 @@ impl UiState {
             y + 48.0 * s,
             w,
             fg,
+            pal,
+            hero_key,
+            phase,
+            hero_p,
             name,
         );
         let songs = self.playlist_detail_songs.clone();
         let dur: u64 = songs.iter().map(|s| s.duration).sum();
         let meta = format!("{} tracks  ·  {}", songs.len(), format_clock(dur));
-        text.draw_line(
+        draw_shimmer_line(
+            text,
             dl,
             FontFace::Mono,
             11.5 * s,
@@ -7708,6 +8028,10 @@ impl UiState {
             y + 72.0 * s,
             w,
             mut_fg,
+            pal,
+            hero_key ^ 0x4488,
+            phase,
+            hero_sub_p,
             &meta,
         );
         y += 86.0 * s;
@@ -7757,7 +8081,7 @@ impl UiState {
         y = divider_y + 18.0 * s;
 
         if self.playlist_detail_id.as_deref() != Some(id) {
-            return self.draw_page_loading(
+            return self.draw_skeleton_list(
                 text,
                 dl,
                 pal,
@@ -7765,7 +8089,8 @@ impl UiState {
                 y,
                 w,
                 s,
-                "Loading playlist tracks...",
+                "fetching playlist tracks...",
+                6,
             );
         }
         if songs.is_empty() {
@@ -7852,7 +8177,17 @@ impl UiState {
             return y + 120.0 * s;
         }
         if self.search_loading {
-            return self.draw_page_loading(text, dl, pal, x, y, w, s, "Searching library...");
+            return self.draw_skeleton_list(
+                text,
+                dl,
+                pal,
+                x,
+                y,
+                w,
+                s,
+                "searching library...",
+                8,
+            );
         }
 
         let found = self.search_results.clone();
@@ -7868,6 +8203,8 @@ impl UiState {
             text.draw_line(dl, FontFace::UiSemiBold, 16.0 * s, x, y + 16.0 * s, w, fg, "Artists");
             y += 28.0 * s;
             let mut px = x;
+            let phase = self.shimmer_phase;
+            let mut new_stagger = 0usize;
             for ar in &found.artists {
                 let tw = text.measure(FontFace::UiSemiBold, 12.5 * s, &ar.name);
                 let badge_info = ar.source.as_deref().map(|src| {
@@ -7884,7 +8221,14 @@ impl UiState {
                 }
                 if y + 30.0 * s >= view_top - 48.0 * s && y <= view_bot + 48.0 * s {
                     let pr = [px, y, pw, 30.0 * s];
+                    let key = hash_key("search-artist", &ar.id);
+                    let p = self.next_item_reveal(key, &mut new_stagger, 0.22);
                     let hovered = self.is_hovered_clipped(pr, self.main_rect);
+                    let border_col = if p < 1.0 {
+                        to_u32(mix_rgba(pal.bdr, pal.acc, (1.0 - p) * 0.45))
+                    } else {
+                        bdr
+                    };
                     dl.rect_bordered(
                         pr[0],
                         pr[1],
@@ -7893,7 +8237,7 @@ impl UiState {
                         15.0 * s,
                         if hovered { hov } else { sel },
                         1.0 * s,
-                        bdr,
+                        border_col,
                     );
                     draw_icon_centered(
                         text,
@@ -7905,7 +8249,8 @@ impl UiState {
                         s,
                         mut_fg,
                     );
-                    text.draw_line(
+                    draw_shimmer_line(
+                        text,
                         dl,
                         FontFace::UiSemiBold,
                         12.5 * s,
@@ -7913,6 +8258,10 @@ impl UiState {
                         pr[1] + 20.0 * s,
                         (pw - 38.0 * s - badge_extra).max(20.0 * s),
                         fg,
+                        pal,
+                        key,
+                        phase,
+                        p,
                         &ar.name,
                     );
                     if let Some((btxt, bw, bh, prov)) = &badge_info {
@@ -8006,6 +8355,8 @@ impl UiState {
         let card_h = art_sz + 56.0 * s;
         let view_top = self.main_rect[1];
         let view_bot = view_top + self.main_rect[3];
+        let phase = self.shimmer_phase;
+        let mut new_stagger = 0usize;
 
         for (i, album) in albums.iter().enumerate() {
             let col = i % cols;
@@ -8018,10 +8369,24 @@ impl UiState {
             }
 
             let cr = [cx, cy, card_w, card_h];
+            let key = hash_key("album", &album.id);
+            let p = self.next_item_reveal(key, &mut new_stagger, 0.26);
             let is_sel = selected == Some(i);
             let is_hov = self.is_hovered_clipped(cr, self.main_rect);
             if is_sel {
                 dl.rect_bordered(cr[0], cr[1], cr[2], cr[3], 10.0 * s, sel, 1.0 * s, acc);
+            } else if p < 1.0 {
+                let bdr_tint = to_u32(mix_rgba(pal.bdr, pal.acc, (1.0 - p) * 0.45));
+                dl.rect_bordered(
+                    cr[0],
+                    cr[1],
+                    cr[2],
+                    cr[3],
+                    10.0 * s,
+                    if is_hov { hov } else { 0 },
+                    1.0 * s,
+                    bdr_tint,
+                );
             } else if is_hov {
                 dl.rect(cr[0], cr[1], cr[2], cr[3], 10.0 * s, hov);
             }
@@ -8100,7 +8465,8 @@ impl UiState {
                 );
             }
 
-            text.draw_line(
+            draw_shimmer_line(
+                text,
                 dl,
                 FontFace::UiSemiBold,
                 13.0 * s,
@@ -8108,13 +8474,19 @@ impl UiState {
                 cy + art_sz + 28.0 * s,
                 art_sz,
                 fg,
+                pal,
+                key,
+                phase,
+                p,
                 &album.name,
             );
             let sub = match album.year {
                 Some(yr) => format!("{} · {yr}", album.artist),
                 None => album.artist.clone(),
             };
-            text.draw_line(
+            let sub_p = ((p - 0.10) / 0.90).clamp(0.0, 1.0);
+            draw_shimmer_line(
+                text,
                 dl,
                 FontFace::UiRegular,
                 11.5 * s,
@@ -8122,6 +8494,10 @@ impl UiState {
                 cy + art_sz + 45.0 * s,
                 art_sz,
                 mut_fg,
+                pal,
+                key ^ 0x7788,
+                phase,
+                sub_p,
                 &sub,
             );
 
@@ -8204,6 +8580,8 @@ impl UiState {
         let view_top = self.main_rect[1];
         let view_bot = view_top + self.main_rect[3];
         let playing_id = self.status.song.as_ref().map(|s| s.id.clone());
+        let phase = self.shimmer_phase;
+        let mut new_stagger = 0usize;
 
         for (i, song) in songs.iter().enumerate() {
             let ry = y + i as f32 * row_h;
@@ -8211,6 +8589,8 @@ impl UiState {
                 continue;
             }
             let rr = [x, ry + 2.0 * s, w, row_h - 4.0 * s];
+            let key = hash_key("song", &song.id) ^ (i as u64).wrapping_mul(0x9e37_79b9);
+            let p = self.next_item_reveal(key, &mut new_stagger, 0.18);
             let is_playing = playing_id.as_deref() == Some(song.id.as_str());
             let is_sel = i == self.selected_idx;
             let is_hov = self.is_hovered_clipped(rr, self.main_rect);
@@ -8299,7 +8679,8 @@ impl UiState {
             } else {
                 (w - 196.0 * s - hov_trim - badge_reserve).max(40.0 * s)
             };
-            let drawn_title_w = text.draw_line(
+            let drawn_title_w = draw_shimmer_line(
+                text,
                 dl,
                 if is_playing {
                     FontFace::UiSemiBold
@@ -8311,6 +8692,10 @@ impl UiState {
                 base_y,
                 title_max,
                 if is_playing { acc } else { fg },
+                pal,
+                key,
+                phase,
+                p,
                 &song.title,
             );
 
@@ -8331,7 +8716,9 @@ impl UiState {
             }
 
             if w > 520.0 * s {
-                text.draw_line(
+                let sub_p = ((p - 0.10) / 0.90).clamp(0.0, 1.0);
+                draw_shimmer_line(
+                    text,
                     dl,
                     FontFace::UiRegular,
                     12.5 * s,
@@ -8339,6 +8726,10 @@ impl UiState {
                     base_y,
                     (x + w - 106.0 * s - hov_trim - artist_col_x).max(40.0 * s),
                     mut_fg,
+                    pal,
+                    key ^ 0x4422,
+                    phase,
+                    sub_p,
                     &song.artist,
                 );
             }
@@ -8588,6 +8979,7 @@ impl UiState {
                     },
                 );
             }
+            self.draw_toggle_flash_ring(dl, pal, mix_r, 6.0 * s, "mix", s);
             self.push_hit(mix_r, HitTarget::ToggleMix);
         }
 
@@ -8870,6 +9262,7 @@ impl UiState {
             1.0 * s,
             if bezel_hov { acc } else { bdr },
         );
+        self.draw_toggle_flash_ring(dl, pal, bezel, 7.0 * s, "ascii", s);
 
         let playing = self.is_playing();
         let px = 9.5 * s;
@@ -9079,6 +9472,22 @@ impl UiState {
         let info_x = art_x + art_sz + 14.0 * s;
         let info_w = (left_zone_w - art_sz - 64.0 * s).max(60.0 * s);
 
+        // #1 Track Handshake timing (0..0.22s text decode, 0..0.32s waveform scan-pulse)
+        let hs_elapsed = if !self.bench_mode {
+            self.playbar_handshake_at
+                .map(|at| self.now.saturating_duration_since(at).as_secs_f32())
+        } else {
+            None
+        };
+        if hs_elapsed.is_some_and(|e| e >= 0.32) {
+            self.playbar_handshake_at = None;
+        }
+        let hs_text_p = hs_elapsed.filter(|&e| e < 0.22).map(|e| {
+            self.visible_shimmers += 1;
+            (e / 0.22).clamp(0.0, 1.0)
+        });
+        let phase = self.shimmer_phase;
+
         let title_w = text.measure(FontFace::UiSemiBold, 13.5 * s, &title);
         let title_r = [info_x, y + 20.0 * s, title_w.min(info_w), 20.0 * s];
         let title_hov = song_album_id.is_some()
@@ -9091,16 +9500,34 @@ impl UiState {
         } else {
             mut_fg
         };
-        text.draw_line(
-            dl,
-            FontFace::UiSemiBold,
-            13.5 * s,
-            info_x,
-            y + 36.0 * s,
-            info_w,
-            title_col,
-            &title,
-        );
+        if let Some(p) = hs_text_p {
+            draw_shimmer_line(
+                text,
+                dl,
+                FontFace::UiSemiBold,
+                13.5 * s,
+                info_x,
+                y + 36.0 * s,
+                info_w,
+                title_col,
+                pal,
+                hash_key("pb-title", &title),
+                phase,
+                p,
+                &title,
+            );
+        } else {
+            text.draw_line(
+                dl,
+                FontFace::UiSemiBold,
+                13.5 * s,
+                info_x,
+                y + 36.0 * s,
+                info_w,
+                title_col,
+                &title,
+            );
+        }
         if let Some(aid) = song_album_id
             && title_r[2] > 0.0
         {
@@ -9111,32 +9538,84 @@ impl UiState {
             let artist_w = text.measure(FontFace::UiRegular, 12.0 * s, &artist_name);
             let artist_r = [info_x, y + 42.0 * s, artist_w.min(info_w), 20.0 * s];
             let artist_hov = artist_r[2] > 0.0 && self.is_hovered(artist_r);
-            let drawn_artist_w = text.draw_line(
+            let drawn_artist_w = if let Some(p) = hs_text_p {
+                draw_shimmer_line(
+                    text,
+                    dl,
+                    FontFace::UiRegular,
+                    12.0 * s,
+                    info_x,
+                    y + 56.0 * s,
+                    info_w,
+                    if artist_hov { fg } else { mut_fg },
+                    pal,
+                    hash_key("pb-artist", &artist_name),
+                    phase,
+                    p,
+                    &artist_name,
+                )
+            } else {
+                text.draw_line(
+                    dl,
+                    FontFace::UiRegular,
+                    12.0 * s,
+                    info_x,
+                    y + 56.0 * s,
+                    info_w,
+                    if artist_hov { fg } else { mut_fg },
+                    &artist_name,
+                )
+            };
+            if !album_name.is_empty() && info_w - drawn_artist_w > 12.0 * s {
+                let suffix = format!(" · {album_name}");
+                if let Some(p) = hs_text_p {
+                    draw_shimmer_line(
+                        text,
+                        dl,
+                        FontFace::UiRegular,
+                        12.0 * s,
+                        info_x + drawn_artist_w,
+                        y + 56.0 * s,
+                        info_w - drawn_artist_w,
+                        mut_fg,
+                        pal,
+                        hash_key("pb-album", &album_name),
+                        phase,
+                        p,
+                        &suffix,
+                    );
+                } else {
+                    text.draw_line(
+                        dl,
+                        FontFace::UiRegular,
+                        12.0 * s,
+                        info_x + drawn_artist_w,
+                        y + 56.0 * s,
+                        info_w - drawn_artist_w,
+                        mut_fg,
+                        &suffix,
+                    );
+                }
+            }
+            if artist_r[2] > 0.0 {
+                self.push_hit(artist_r, HitTarget::OpenArtist(arid));
+            }
+        } else if let Some(p) = hs_text_p {
+            draw_shimmer_line(
+                text,
                 dl,
                 FontFace::UiRegular,
                 12.0 * s,
                 info_x,
                 y + 56.0 * s,
                 info_w,
-                if artist_hov { fg } else { mut_fg },
-                &artist_name,
+                mut_fg,
+                pal,
+                hash_key("pb-sub", &sub),
+                phase,
+                p,
+                &sub,
             );
-            if !album_name.is_empty() && info_w - drawn_artist_w > 12.0 * s {
-                let suffix = format!(" · {album_name}");
-                text.draw_line(
-                    dl,
-                    FontFace::UiRegular,
-                    12.0 * s,
-                    info_x + drawn_artist_w,
-                    y + 56.0 * s,
-                    info_w - drawn_artist_w,
-                    mut_fg,
-                    &suffix,
-                );
-            }
-            if artist_r[2] > 0.0 {
-                self.push_hit(artist_r, HitTarget::OpenArtist(arid));
-            }
         } else {
             text.draw_line(
                 dl,
@@ -9177,6 +9656,7 @@ impl UiState {
                     mut_fg
                 },
             );
+            self.draw_toggle_flash_ring(dl, pal, star_r, 6.0 * s, "star", s);
             self.push_hit(star_r, HitTarget::PlayStarCurrent);
         }
 
@@ -9221,6 +9701,7 @@ impl UiState {
 
         let shuf_r = [prev_r[0] - 38.0 * s, btn_y + 3.0 * s, 32.0 * s, 30.0 * s];
         self.draw_icon_btn(text, dl, pal, shuf_r, Icon::Shuffle, 15.0, false, s);
+        self.draw_toggle_flash_ring(dl, pal, shuf_r, 6.0 * s, "shuf", s);
         self.push_hit(shuf_r, HitTarget::PlayShuffle);
 
         let rep_icon = if self.status.repeat == Repeat::One {
@@ -9231,6 +9712,7 @@ impl UiState {
         let rep_active = self.status.repeat != Repeat::Off;
         let rep_r = [next_r[0] + 38.0 * s, btn_y + 3.0 * s, 32.0 * s, 30.0 * s];
         self.draw_icon_btn(text, dl, pal, rep_r, rep_icon, 15.0, rep_active, s);
+        self.draw_toggle_flash_ring(dl, pal, rep_r, 6.0 * s, "rep", s);
         self.push_hit(rep_r, HitTarget::PlayRepeat);
 
         // Terminal ASCII Waveform / Progress Scrub Bar
@@ -9294,9 +9776,21 @@ impl UiState {
                 .as_ref()
                 .map_or("velplay", |song| song.id.as_str()),
         );
-        let is_buffering = !self.bench_mode && self.status.state == PlayState::Loading;
+        // #1 Track-Handshake Native ASCII Decode on the Timeline (0..0.32s)
+        let hs_scan = hs_elapsed.filter(|&e| e < 0.32).map(|e| {
+            self.visible_shimmers += 1;
+            (e / 0.32) * cols as f32
+        });
+        // #2 Native Terminal Buffer Wave on seek or PlayState::Loading
+        if self.seek_buffer_until.is_some_and(|u| self.now >= u) {
+            self.seek_buffer_until = None;
+        }
+        let is_buffering = !self.bench_mode
+            && (self.status.state == PlayState::Loading
+                || self.seek_buffer_until.is_some_and(|u| self.now < u));
         let buf_scan_x = if is_buffering {
-            Some((self.anim_phase * 2.2).fract() * cols as f32)
+            self.visible_shimmers += 1;
+            Some((self.shimmer_phase * 2.2).fract() * cols as f32)
         } else {
             None
         };
@@ -9324,6 +9818,15 @@ impl UiState {
             AsciiMeterMode::ShadeBlock => BLOCK_EIGHTHS,
             AsciiMeterMode::PureAscii => ASCII_LEVELS,
         };
+        let hs_glyphs: [char; 5] = match self.meter.mode {
+            AsciiMeterMode::ShadeBlock => ['▓', '#', '=', '+', '/'],
+            AsciiMeterMode::PureAscii => ['#', '=', '+', '/', '-'],
+        };
+        let hs_placeholder = match self.meter.mode {
+            AsciiMeterMode::ShadeBlock => '░',
+            AsciiMeterMode::PureAscii => '.',
+        };
+        let phase_step = (self.shimmer_phase * 24.0) as u64;
         let audio_boost = if playing && dur > 0 {
             self.meter.disp_left.max(self.meter.disp_right) * 0.28
         } else {
@@ -9343,8 +9846,8 @@ impl UiState {
         for i in 0..cols {
             let (mut ch, mut col) = if is_radio {
                 if playing {
-                    let wv = (i as f32 * 0.28 - self.anim_phase * 2.4).sin() * 0.55
-                        + (i as f32 * 0.13 + self.anim_phase * 1.1).cos() * 0.45;
+                    let wv = (i as f32 * 0.28 - self.shimmer_phase * 2.4).sin() * 0.55
+                        + (i as f32 * 0.13 + self.shimmer_phase * 1.1).cos() * 0.45;
                     let norm = (wv * 0.5 + 0.5).clamp(0.0, 1.0);
                     match self.meter.mode {
                         AsciiMeterMode::ShadeBlock => {
@@ -9406,7 +9909,23 @@ impl UiState {
                 }
             };
 
-            // Native Terminal Buffer Wave while PlayState::Loading
+            // #1 Track-Handshake Native ASCII Decode frontier (0..0.32s)
+            if let Some(frontier) = hs_scan {
+                let dist = i as f32 - frontier;
+                if dist.abs() < 2.2 {
+                    let gi = (seed
+                        .wrapping_add(i as u64 * 31)
+                        .wrapping_add(phase_step * 7) as usize)
+                        % hs_glyphs.len();
+                    ch = hs_glyphs[gi];
+                    col = mix_rgba(pal.acc, pal.fg, 0.45);
+                } else if dist > 1.5 {
+                    ch = hs_placeholder;
+                    col = with_alpha(pal.mut_fg, 0.28);
+                }
+            }
+
+            // #2 Native Terminal Buffer Wave (wrapped 6-cell shade sweep)
             if let Some(bx_pos) = buf_scan_x {
                 let d0 = (i as f32 - bx_pos).abs();
                 let d = d0.min(cols as f32 - d0);
@@ -9558,6 +10077,7 @@ impl UiState {
             Icon::Volume
         };
         self.draw_icon_btn(text, dl, pal, mute_r, vol_icon, 16.0, self.status.muted, s);
+        self.draw_toggle_flash_ring(dl, pal, mute_r, 6.0 * s, "mute", s);
         self.push_hit(mute_r, HitTarget::PlayMute);
 
         let mix_r = [mute_r[0] - 36.0 * s, y + 27.0 * s, 32.0 * s, 30.0 * s];
@@ -9592,6 +10112,7 @@ impl UiState {
             } else {
                 self.draw_icon_btn(text, dl, pal, mix_r, Icon::Mix, 15.0, mix_active, s);
             }
+            self.draw_toggle_flash_ring(dl, pal, mix_r, 6.0 * s, "mix", s);
             self.push_hit(mix_r, HitTarget::ToggleMix);
         }
 
@@ -9661,6 +10182,7 @@ impl UiState {
                     1.0 * s,
                     if bezel_hov { acc } else { bdr },
                 );
+                self.draw_toggle_flash_ring(dl, pal, bezel, 6.0 * s, "ascii", s);
                 let playing = self.is_playing();
                 draw_ascii_vu_row(
                     text,
@@ -9715,6 +10237,10 @@ impl UiState {
             self.toast = None;
             return;
         }
+        let elapsed_ms = (elapsed * 1000.0) as u64;
+        if !self.bench_mode && (elapsed_ms < 180 || (2180..=2420).contains(&elapsed_ms)) {
+            self.visible_shimmers += 1;
+        }
         let alpha = if elapsed <= 2.2 {
             1.0
         } else {
@@ -9729,7 +10255,8 @@ impl UiState {
 
         let px_sz = 12.0 * s;
         let tw = text.measure(FontFace::Mono, px_sz, &full_str);
-        let pw = (tw + 24.0 * s).min((w - 32.0 * s).max(100.0 * s));
+        let cursor_pad = 10.0 * s;
+        let pw = (tw + 24.0 * s + cursor_pad).min((w - 32.0 * s).max(100.0 * s));
         let ph = 32.0 * s;
         let px = w - pw - 20.0 * s;
         let py = (body_h - ph - 14.0 * s).max(14.0 * s);
@@ -9758,29 +10285,57 @@ impl UiState {
 
         let tx = px + 12.0 * s;
         let ty = py + 20.5 * s;
-        let max_tw = (pw - 24.0 * s).max(20.0 * s);
-        let tag_w = text.draw_line(
-            dl,
-            FontFace::Mono,
-            px_sz,
-            tx,
-            ty,
-            max_tw,
-            to_u32(with_alpha(pal.acc, alpha)),
-            &tag_str,
-        );
-        if !detail.is_empty() && max_tw - tag_w > 6.0 * s {
-            let rest = format!(" {detail}");
-            text.draw_line(
+        let max_tw = (pw - 24.0 * s - cursor_pad).max(20.0 * s);
+        if elapsed < 0.14 && !self.bench_mode {
+            let p = (elapsed / 0.14).clamp(0.0, 1.0);
+            let dw = draw_shimmer_line(
+                text,
                 dl,
                 FontFace::Mono,
                 px_sz,
-                tx + tag_w,
+                tx,
                 ty,
-                max_tw - tag_w,
+                max_tw,
                 to_u32(with_alpha(pal.fg, alpha)),
-                &rest,
+                pal,
+                hash_key("toast", &full_str),
+                self.shimmer_phase,
+                p,
+                &full_str,
             );
+            let _ = text.draw_char(
+                dl,
+                FontFace::Mono,
+                px_sz,
+                tx + dw + 2.0 * s,
+                ty,
+                to_u32(with_alpha(pal.acc, alpha)),
+                '█',
+            );
+        } else {
+            let tag_w = text.draw_line(
+                dl,
+                FontFace::Mono,
+                px_sz,
+                tx,
+                ty,
+                max_tw,
+                to_u32(with_alpha(pal.acc, alpha)),
+                &tag_str,
+            );
+            if !detail.is_empty() && max_tw - tag_w > 6.0 * s {
+                let rest = format!(" {detail}");
+                text.draw_line(
+                    dl,
+                    FontFace::Mono,
+                    px_sz,
+                    tx + tag_w,
+                    ty,
+                    max_tw - tag_w,
+                    to_u32(with_alpha(pal.fg, alpha)),
+                    &rest,
+                );
+            }
         }
     }
 
@@ -11680,24 +12235,88 @@ impl UiState {
         let bdr = to_u32(with_alpha(pal.bdr, 0.85));
         if let (Some(cid), Some(atlas)) = (cover_id, covers) {
             if let Some(uv) = atlas.get_uv(cid, self.frame) {
-                dl.image(x, y, size, size, radius, uv, 0xFFFF_FFFF, 1.0 * s, bdr);
+                if self.bench_mode {
+                    dl.image(x, y, size, size, radius, uv, 0xFFFF_FFFF, 1.0 * s, bdr);
+                    return;
+                }
+                let was_loading = self.cover_was_loading.remove(cid);
+                let revealed_at = if was_loading || !self.cover_revealed_at.contains_key(cid) {
+                    if self.cover_revealed_at.len() >= MAX_COVER_REVEAL_CACHE {
+                        let now = self.now;
+                        self.cover_revealed_at.retain(|_, ts| {
+                            now.saturating_duration_since(*ts) < Duration::from_secs(2)
+                        });
+                        if self.cover_revealed_at.len() >= MAX_COVER_REVEAL_CACHE {
+                            self.cover_revealed_at.clear();
+                        }
+                    }
+                    self.cover_revealed_at.insert(cid.to_owned(), self.now);
+                    self.now
+                } else {
+                    self.cover_revealed_at[cid]
+                };
+                let elapsed = self.now.saturating_duration_since(revealed_at).as_secs_f32();
+                let t = (elapsed / COVER_DISSOLVE_SECS).clamp(0.0, 1.0);
+                let alpha_u8 = (smoothstep(0.0, 0.85, t) * 255.0).round().clamp(0.0, 255.0) as u8;
+                if alpha_u8 < 255 {
+                    dl.rect(x, y, size, size, radius, to_u32(pal.sec));
+                }
+                dl.image(
+                    x,
+                    y,
+                    size,
+                    size,
+                    radius,
+                    uv,
+                    rgba(0xFF, 0xFF, 0xFF, alpha_u8),
+                    1.0 * s,
+                    bdr,
+                );
+                if t < 1.0 {
+                    let seed = hash_str(cid);
+                    self.draw_cover_dissolve_overlay(
+                        text, dl, pal, x, y, size, size, seed, t, s,
+                    );
+                }
                 return;
             }
-            if !self.bench_mode
-                && self.connected
-                && !atlas.is_failed(cid)
-                && *cover_reqs < MAX_COVER_REQS_PER_FRAME
-                && atlas.needs_path(cid)
-            {
-                atlas.mark_path_requested(cid);
-                self.pending_actions
-                    .push(UiAction::FetchCover(cid.to_owned()));
-                *cover_reqs += 1;
+            if !self.bench_mode && self.connected && !atlas.is_failed(cid) {
+                if *cover_reqs < MAX_COVER_REQS_PER_FRAME && atlas.needs_path(cid) {
+                    atlas.mark_path_requested(cid);
+                    self.pending_actions
+                        .push(UiAction::FetchCover(cid.to_owned()));
+                    *cover_reqs += 1;
+                }
+                self.cover_was_loading.insert(cid.to_owned());
+                let seed = hash_str(cid);
+                self.draw_ascii_matrix_shimmer(text, dl, pal, x, y, size, size, radius, seed, s);
+                let throb_sz = (size * 0.28).clamp(14.0 * s, 26.0 * s);
+                if size >= 72.0 * s {
+                    let halo_sz = throb_sz + 14.0 * s;
+                    dl.rect(
+                        x + (size - halo_sz) * 0.5,
+                        y + (size - halo_sz) * 0.5,
+                        halo_sz,
+                        halo_sz,
+                        halo_sz * 0.5,
+                        to_u32(with_alpha(pal.bg, 0.78)),
+                    );
+                }
+                draw_throbber(
+                    dl,
+                    x + size * 0.5,
+                    y + size * 0.5,
+                    throb_sz,
+                    self.anim_tick,
+                    to_u32(pal.acc),
+                );
+                self.visible_throbbers += 1;
+                return;
             }
         }
 
-        // Deterministic tinted placeholder + centered vector icon when cover is
-        // loading, missing, failed, disconnected, or in offline --bench mode.
+        // Deterministic tinted placeholder + centered vector icon when cover is missing,
+        // failed, disconnected, or in offline --bench mode.
         let h = hash_str(cover_id.unwrap_or(label));
         let top = fallback_tint(h, pal);
         let bot = to_u32(pal.sel);
@@ -11825,7 +12444,157 @@ impl UiState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_page_loading(
+    fn draw_ascii_matrix_shimmer(
+        &mut self,
+        text: &mut TextEngine,
+        dl: &mut DrawList,
+        pal: &Palette,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        seed: u64,
+        s: f32,
+    ) {
+        dl.rect_bordered(x, y, w, h, radius, to_u32(pal.sec), 1.0 * s, to_u32(pal.bdr));
+        self.visible_shimmers += 1;
+
+        if dl.prims.len() >= SHIMMER_PRIM_BUDGET || w < 30.0 * s || h < 24.0 * s {
+            return;
+        }
+
+        let (cols, rows, font_px, pad) = if w >= 84.0 * s {
+            let cols = ((w / (22.0 * s)).round() as usize).clamp(6, 8);
+            let rows = ((h / (24.0 * s)).round() as usize).clamp(5, 7);
+            let px = (w / 9.5).clamp(10.0 * s, 14.0 * s);
+            (cols, rows, px, 6.0 * s)
+        } else {
+            let px = (w * 0.28).clamp(8.0 * s, 11.0 * s);
+            (3usize, 2usize, px, 3.0 * s)
+        };
+
+        let inner_w = (w - pad * 2.0).max(1.0);
+        let inner_h = (h - pad * 2.0).max(1.0);
+        let cell_w = inner_w / cols as f32;
+        let cell_h = inner_h / rows as f32;
+        let glyph_w = font_px * 0.6;
+        let phase = self.shimmer_phase;
+        let phase_step = (phase * 14.0) as u64;
+
+        let col_dim = to_u32(with_alpha(pal.ph, 0.32));
+        let col_low = to_u32(with_alpha(pal.mut_fg, 0.42));
+        let col_mid = to_u32(with_alpha(pal.mut_fg, 0.62));
+        let col_hi = to_u32(with_alpha(pal.acc, 0.72));
+
+        dl.push_clip(
+            x + 2.0 * s,
+            y + 2.0 * s,
+            (w - 4.0 * s).max(1.0),
+            (h - 4.0 * s).max(1.0),
+        );
+        for row in 0..rows {
+            for col in 0..cols {
+                if dl.prims.len() >= SHIMMER_PRIM_BUDGET {
+                    break;
+                }
+                let jitter = (hash01(seed, col, row) - 0.5) * 0.22;
+                let wave = (((col as f32 * 0.55 + row as f32 * 0.48) - phase * 4.2).sin() * 0.5
+                    + 0.5
+                    + jitter)
+                    .clamp(0.0, 1.0);
+                let sel_h = mix_u64(
+                    seed ^ ((col as u64) << 16) ^ (row as u64) ^ (phase_step / 2),
+                ) as usize;
+                let (ch, color) = if wave < 0.30 {
+                    (['·', ':'][sel_h % 2], col_dim)
+                } else if wave < 0.62 {
+                    (['░', '-', '+'][sel_h % 3], col_low)
+                } else if wave < 0.84 {
+                    (['▒', '=', '/'][sel_h % 3], col_mid)
+                } else {
+                    (['▓', '#'][sel_h % 2], col_hi)
+                };
+                let cell_x = x + pad + col as f32 * cell_w + (cell_w - glyph_w) * 0.5;
+                let cell_y = y + pad + row as f32 * cell_h + (cell_h + font_px * 0.72) * 0.5;
+                text.draw_char(dl, FontFace::Mono, font_px, cell_x, cell_y, color, ch);
+            }
+        }
+        dl.pop_clip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cover_dissolve_overlay(
+        &mut self,
+        text: &mut TextEngine,
+        dl: &mut DrawList,
+        pal: &Palette,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        seed: u64,
+        t: f32,
+        s: f32,
+    ) {
+        self.visible_shimmers += 1;
+        if dl.prims.len() >= SHIMMER_PRIM_BUDGET || w < 24.0 * s || h < 24.0 * s {
+            return;
+        }
+
+        let (cols, rows, font_px) = if w >= 72.0 * s {
+            (6usize, 6usize, (w / 8.5).clamp(10.0 * s, 15.0 * s))
+        } else {
+            (3usize, 2usize, (w * 0.28).clamp(8.0 * s, 11.0 * s))
+        };
+
+        let cell_w = w / cols as f32;
+        let cell_h = h / rows as f32;
+        let glyph_w = font_px * 0.6;
+        let phase_step = (self.shimmer_phase * 24.0) as u64;
+        let backing_col = to_u32(with_alpha(pal.sec, (1.0 - t * 0.65).clamp(0.15, 0.85)));
+        let muted_col = to_u32(with_alpha(pal.mut_fg, (0.68 * (1.0 - t * 0.45)).clamp(0.2, 0.7)));
+        let muted_glyphs = ['░', '▒', ':', '+', '/'];
+        let frontier_glyphs = ['▓', '#', '=', '+', '>'];
+
+        dl.push_clip(
+            x + 1.0 * s,
+            y + 1.0 * s,
+            (w - 2.0 * s).max(1.0),
+            (h - 2.0 * s).max(1.0),
+        );
+        for row in 0..rows {
+            for col in 0..cols {
+                if dl.prims.len() >= SHIMMER_PRIM_BUDGET {
+                    break;
+                }
+                let thresh = (row as f32 / rows as f32) * 0.52 + hash01(seed, col, row) * 0.32;
+                let cx = x + col as f32 * cell_w;
+                let cy = y + row as f32 * cell_h;
+                let gx = cx + (cell_w - glyph_w) * 0.5;
+                let gy = cy + (cell_h + font_px * 0.72) * 0.5;
+                let hval = mix_u64(
+                    seed ^ ((col as u64).wrapping_mul(0x9e37_79b9))
+                        ^ ((row as u64).wrapping_mul(0x85eb_ca6b))
+                        ^ phase_step,
+                ) as usize;
+                if t < thresh {
+                    dl.rect(cx, cy, cell_w + 0.5, cell_h + 0.5, 0.0, backing_col);
+                    let ch = muted_glyphs[hval % muted_glyphs.len()];
+                    text.draw_char(dl, FontFace::Mono, font_px, gx, gy, muted_col, ch);
+                } else if t < thresh + 0.16 {
+                    let fade = (1.0 - (t - thresh) / 0.16).clamp(0.0, 1.0);
+                    let fcol = to_u32(with_alpha(pal.acc, fade));
+                    let ch = frontier_glyphs[hval % frontier_glyphs.len()];
+                    text.draw_char(dl, FontFace::Mono, font_px, gx, gy, fcol, ch);
+                }
+            }
+        }
+        dl.pop_clip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_skeleton_header(
         &mut self,
         text: &mut TextEngine,
         dl: &mut DrawList,
@@ -11836,22 +12605,203 @@ impl UiState {
         s: f32,
         msg: &str,
     ) -> f32 {
-        let card_h = 64.0 * s;
-        dl.rect_bordered(
-            x,
-            y,
-            w,
-            card_h,
-            10.0 * s,
-            to_u32(pal.sec),
-            1.0 * s,
-            to_u32(pal.bdr),
-        );
         let throb_sz = 16.0 * s;
         draw_throbber(
             dl,
-            x + 20.0 * s + throb_sz * 0.5,
-            y + card_h * 0.5,
+            x + throb_sz * 0.5,
+            y + 12.0 * s,
+            throb_sz,
+            self.anim_tick,
+            to_u32(pal.acc),
+        );
+        self.visible_throbbers += 1;
+        self.visible_shimmers += 1;
+        text.draw_line(
+            dl,
+            FontFace::Mono,
+            12.0 * s,
+            x + throb_sz + 10.0 * s,
+            y + 16.5 * s,
+            (w - throb_sz - 12.0 * s).max(40.0 * s),
+            to_u32(pal.mut_fg),
+            msg,
+        );
+        y + 34.0 * s
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_skeleton_album_grid(
+        &mut self,
+        text: &mut TextEngine,
+        dl: &mut DrawList,
+        pal: &Palette,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        s: f32,
+        msg: &str,
+    ) -> f32 {
+        y = self.draw_skeleton_header(text, dl, pal, x, y, w, s, msg);
+
+        let gap = 16.0 * s;
+        let min_card = 154.0 * s;
+        let cols = (((w + gap) / (min_card + gap)).floor() as usize).max(2);
+        let card_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let art_sz = card_w - 16.0 * s;
+        let card_h = art_sz + 56.0 * s;
+        let rows = 2usize;
+        let phase = self.shimmer_phase;
+
+        for row in 0..rows {
+            for col in 0..cols {
+                let cx = x + col as f32 * (card_w + gap);
+                let cy = y + row as f32 * (card_h + gap);
+                let seed = hash_str("skel-album") ^ ((row * 31 + col) as u64).wrapping_mul(0x9e37_79b9);
+                let art_x = cx + 8.0 * s;
+                let art_y = cy + 8.0 * s;
+                self.draw_ascii_matrix_shimmer(
+                    text,
+                    dl,
+                    pal,
+                    art_x,
+                    art_y,
+                    art_sz,
+                    art_sz,
+                    8.0 * s,
+                    seed,
+                    s,
+                );
+                let title_len = 10 + ((seed as usize) % 6);
+                let sub_len = 7 + (((seed >> 8) as usize) % 5);
+                draw_skeleton_mono_bar(
+                    text,
+                    dl,
+                    pal,
+                    art_x,
+                    cy + art_sz + 28.0 * s,
+                    art_sz,
+                    12.0 * s,
+                    title_len,
+                    seed ^ 0x1111,
+                    phase,
+                );
+                draw_skeleton_mono_bar(
+                    text,
+                    dl,
+                    pal,
+                    art_x,
+                    cy + art_sz + 45.0 * s,
+                    art_sz * 0.78,
+                    10.5 * s,
+                    sub_len,
+                    seed ^ 0x2222,
+                    phase,
+                );
+            }
+        }
+        y + rows as f32 * (card_h + gap)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_skeleton_list(
+        &mut self,
+        text: &mut TextEngine,
+        dl: &mut DrawList,
+        pal: &Palette,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        s: f32,
+        msg: &str,
+        rows: usize,
+    ) -> f32 {
+        y = self.draw_skeleton_header(text, dl, pal, x, y, w, s, msg);
+
+        let row_h = 50.0 * s;
+        let phase = self.shimmer_phase;
+        let div_col = to_u32(with_alpha(pal.bdr, 0.45));
+        for i in 0..rows {
+            let ry = y + i as f32 * row_h;
+            let seed = hash_str("skel-row") ^ (i as u64).wrapping_mul(0xbf58_476d);
+            let av_sz = 34.0 * s;
+            self.draw_ascii_matrix_shimmer(
+                text,
+                dl,
+                pal,
+                x + 10.0 * s,
+                ry + 8.0 * s,
+                av_sz,
+                av_sz,
+                7.0 * s,
+                seed,
+                s,
+            );
+            let name_len = 14 + ((seed as usize) % 12);
+            draw_skeleton_mono_bar(
+                text,
+                dl,
+                pal,
+                x + 56.0 * s,
+                ry + 28.0 * s,
+                (w - 190.0 * s).max(60.0 * s),
+                12.5 * s,
+                name_len,
+                seed ^ 0x3333,
+                phase,
+            );
+            draw_skeleton_mono_bar(
+                text,
+                dl,
+                pal,
+                x + w - 108.0 * s,
+                ry + 28.0 * s,
+                84.0 * s,
+                11.0 * s,
+                7,
+                seed ^ 0x4444,
+                phase,
+            );
+            dl.rect(
+                x + 56.0 * s,
+                ry + row_h - 1.0 * s,
+                (w - 64.0 * s).max(0.0),
+                1.0 * s,
+                0.0,
+                div_col,
+            );
+        }
+        y + rows as f32 * row_h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_skeleton_detail(
+        &mut self,
+        text: &mut TextEngine,
+        dl: &mut DrawList,
+        pal: &Palette,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        s: f32,
+        msg: &str,
+        round_avatar: bool,
+    ) -> f32 {
+        let art_sz = if round_avatar { 112.0 * s } else { 156.0 * s };
+        let radius = if round_avatar { art_sz * 0.5 } else { 10.0 * s };
+        let phase = self.shimmer_phase;
+        let hero_seed = hash_str(msg);
+
+        self.draw_ascii_matrix_shimmer(
+            text, dl, pal, x, y, art_sz, art_sz, radius, hero_seed, s,
+        );
+
+        let info_x = x + art_sz + 24.0 * s;
+        let info_w = (w - art_sz - 24.0 * s).max(120.0 * s);
+        let throb_sz = 14.0 * s;
+        draw_throbber(
+            dl,
+            info_x + throb_sz * 0.5,
+            y + 14.0 * s,
             throb_sz,
             self.anim_tick,
             to_u32(pal.acc),
@@ -11859,15 +12809,107 @@ impl UiState {
         self.visible_throbbers += 1;
         text.draw_line(
             dl,
-            FontFace::UiRegular,
-            13.0 * s,
-            x + 20.0 * s + throb_sz + 10.0 * s,
-            y + card_h * 0.5 + 4.5 * s,
-            (w - 48.0 * s - throb_sz).max(40.0 * s),
-            to_u32(pal.mut_fg),
+            FontFace::Mono,
+            11.0 * s,
+            info_x + throb_sz + 8.0 * s,
+            y + 18.0 * s,
+            (info_w - throb_sz - 10.0 * s).max(40.0 * s),
+            to_u32(pal.acc),
             msg,
         );
-        y + card_h + 16.0 * s
+        draw_skeleton_mono_bar(
+            text,
+            dl,
+            pal,
+            info_x,
+            y + 52.0 * s,
+            info_w * 0.72,
+            18.0 * s,
+            16,
+            hero_seed ^ 0x5555,
+            phase,
+        );
+        draw_skeleton_mono_bar(
+            text,
+            dl,
+            pal,
+            info_x,
+            y + 80.0 * s,
+            info_w * 0.45,
+            13.0 * s,
+            12,
+            hero_seed ^ 0x6666,
+            phase,
+        );
+        draw_skeleton_mono_bar(
+            text,
+            dl,
+            pal,
+            info_x,
+            y + 104.0 * s,
+            info_w * 0.36,
+            11.0 * s,
+            14,
+            hero_seed ^ 0x7777,
+            phase,
+        );
+
+        y += art_sz + 24.0 * s;
+        dl.rect(x, y, w, 1.0 * s, 0.0, to_u32(pal.bdr));
+        y += 14.0 * s;
+
+        let row_h = 46.0 * s;
+        let div_col = to_u32(with_alpha(pal.bdr, 0.45));
+        for i in 0..6usize {
+            let ry = y + i as f32 * row_h;
+            let seed = hero_seed ^ (i as u64).wrapping_mul(0x94d0_49bb);
+            self.draw_ascii_matrix_shimmer(
+                text,
+                dl,
+                pal,
+                x + 42.0 * s,
+                ry + 7.0 * s,
+                32.0 * s,
+                32.0 * s,
+                5.0 * s,
+                seed,
+                s,
+            );
+            let title_len = 12 + ((seed as usize) % 10);
+            draw_skeleton_mono_bar(
+                text,
+                dl,
+                pal,
+                x + 88.0 * s,
+                ry + 26.0 * s,
+                (w - 190.0 * s).max(60.0 * s),
+                12.5 * s,
+                title_len,
+                seed ^ 0x8888,
+                phase,
+            );
+            draw_skeleton_mono_bar(
+                text,
+                dl,
+                pal,
+                x + w - 58.0 * s,
+                ry + 26.0 * s,
+                48.0 * s,
+                11.0 * s,
+                4,
+                seed ^ 0x9999,
+                phase,
+            );
+            dl.rect(
+                x + 88.0 * s,
+                ry + row_h - 1.0 * s,
+                (w - 96.0 * s).max(0.0),
+                1.0 * s,
+                0.0,
+                div_col,
+            );
+        }
+        y + 6.0 * row_h
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12808,6 +13850,21 @@ fn hash_str(s: &str) -> u64 {
     h
 }
 
+fn hash_key(tag: &str, id: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in tag.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= 0xFF;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for b in id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 #[inline]
 fn mix_u64(mut x: u64) -> u64 {
     x ^= x >> 33;
@@ -12816,6 +13873,148 @@ fn mix_u64(mut x: u64) -> u64 {
     x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     x ^= x >> 33;
     x
+}
+
+#[inline]
+fn hash01(seed: u64, a: usize, b: usize) -> f32 {
+    let h = mix_u64(
+        seed ^ (a as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (b as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9),
+    );
+    ((h >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shimmer_line(
+    text: &mut TextEngine,
+    dl: &mut DrawList,
+    face: FontFace,
+    px: f32,
+    x: f32,
+    baseline_y: f32,
+    max_width: f32,
+    color: u32,
+    pal: &Palette,
+    seed: u64,
+    phase: f32,
+    progress: f32,
+    s: &str,
+) -> f32 {
+    if progress >= 1.0 || s.is_empty() || max_width <= 1.0 || dl.prims.len() >= SHIMMER_PRIM_BUDGET
+    {
+        return text.draw_line(dl, face, px, x, baseline_y, max_width, color, s);
+    }
+
+    let mut visible_chars = 0usize;
+    let mut acc_w = 0.0f32;
+    let mut utf8_buf = [0u8; 4];
+    for ch in s.chars() {
+        let cw = text.measure(face, px, ch.encode_utf8(&mut utf8_buf));
+        if acc_w + cw > max_width {
+            break;
+        }
+        acc_w += cw;
+        visible_chars += 1;
+    }
+    if visible_chars == 0 {
+        return 0.0;
+    }
+
+    let resolved = ((visible_chars as f32) * progress).floor() as usize;
+    let frontier_end = (resolved + 2).min(visible_chars);
+    let phase_step = (phase * 22.0) as u64;
+    let acc_col = to_u32(pal.acc);
+    let trail_col = to_u32(with_alpha(pal.ph, 0.45));
+    let mono_px = (px * 0.92).max(8.0);
+    let mono_adv_est = mono_px * 0.62;
+
+    let mut cx = x;
+    let limit = x + max_width;
+    for (idx, ch) in s.chars().take(visible_chars).enumerate() {
+        if ch.is_whitespace() {
+            let adv = text.draw_char(dl, face, px, cx, baseline_y, color, ' ');
+            cx += adv;
+            if cx >= limit {
+                break;
+            }
+            continue;
+        }
+
+        if idx < resolved {
+            let adv = text.draw_char(dl, face, px, cx, baseline_y, color, ch);
+            cx += adv;
+        } else if idx < frontier_end {
+            if cx + mono_adv_est > limit {
+                break;
+            }
+            let h = mix_u64(
+                seed ^ (idx as u64).wrapping_mul(0x9e37_79b9)
+                    ^ phase_step.wrapping_mul(0x517c_c1b7),
+            );
+            let gch = FRONTIER_GLYPHS[(h as usize) % FRONTIER_GLYPHS.len()];
+            let adv = text.draw_char(dl, FontFace::Mono, mono_px, cx, baseline_y, acc_col, gch);
+            cx += adv;
+        } else {
+            if cx + mono_adv_est > limit {
+                break;
+            }
+            let h = mix_u64(
+                seed ^ (idx as u64).wrapping_mul(0x27d4_eb2d)
+                    ^ (phase_step / 3).wrapping_mul(0x1656_67b1),
+            );
+            let gch = TRAIL_GLYPHS[(h as usize) % TRAIL_GLYPHS.len()];
+            let adv = text.draw_char(dl, FontFace::Mono, mono_px, cx, baseline_y, trail_col, gch);
+            cx += adv;
+        }
+        if cx >= limit {
+            break;
+        }
+    }
+    (cx - x).min(max_width)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_skeleton_mono_bar(
+    text: &mut TextEngine,
+    dl: &mut DrawList,
+    pal: &Palette,
+    x: f32,
+    baseline_y: f32,
+    max_width: f32,
+    px: f32,
+    chars: usize,
+    seed: u64,
+    phase: f32,
+) {
+    if dl.prims.len() >= SHIMMER_PRIM_BUDGET || max_width <= 4.0 {
+        return;
+    }
+    let mut cx = x;
+    let limit = x + max_width;
+    let est_adv = px * 0.62;
+    for i in 0..chars {
+        if cx + est_adv > limit || dl.prims.len() >= SHIMMER_PRIM_BUDGET {
+            break;
+        }
+        let wave = ((i as f32 * 0.42) - phase * 4.8 + hash01(seed, i, 0) * 1.1).sin() * 0.5 + 0.5;
+        let (ch, col) = if wave < 0.35 {
+            ('·', to_u32(with_alpha(pal.ph, 0.38)))
+        } else if wave < 0.72 {
+            ('░', to_u32(with_alpha(pal.mut_fg, 0.42)))
+        } else if wave < 0.90 {
+            ('▒', to_u32(with_alpha(pal.mut_fg, 0.60)))
+        } else {
+            ('▓', to_u32(with_alpha(pal.acc, 0.65)))
+        };
+        let adv = text.draw_char(dl, FontFace::Mono, px, cx, baseline_y, col, ch);
+        cx += adv;
+    }
 }
 
 #[inline]
@@ -13386,17 +14585,17 @@ mod tests {
         let mut text = TextEngine::new();
         let mut dl = DrawList::new(8192);
         ui.build_draw_list(&mut text, &mut dl, Some(&mut atlas));
-        assert_eq!(ui.visible_throbbers, 0);
-        assert!(ui.take_actions().contains(&UiAction::FetchCover("cov-live".to_owned())));
+        assert!(ui.visible_throbbers > 0);
         assert!(ui.has_visible_eq);
         assert!(ui.has_active_animation());
-        assert_eq!(ui.desired_anim_ms(), 40);
 
-        // Pausing playback settles immediately to 0 Hz idle wakeup (even if cover is still pending)!
+        // Mark cover failed, pause playback, and advance past initial row materialize -> 0 Hz idle wakeup!
+        atlas.mark_failed("cov-live");
         ui.status.state = PlayState::Paused;
         let settled = ui.now + Duration::from_millis(300);
         ui.build_draw_list_at(&mut text, &mut dl, Some(&mut atlas), settled);
         assert_eq!(ui.visible_throbbers, 0);
+        assert_eq!(ui.visible_shimmers, 0);
         assert!(!ui.has_visible_eq);
         assert!(!ui.has_active_animation());
         assert_eq!(ui.desired_anim_ms(), 0);
@@ -14038,18 +15237,18 @@ mod tests {
     }
 
     #[test]
-    fn newly_seen_album_cards_and_artist_rows_render_crisply_with_zero_idle_wakeups() {
+    fn newly_seen_album_cards_and_artist_rows_shimmer_then_settle_to_zero_idle_wakeups() {
         let mut text = TextEngine::new();
         let mut dl = DrawList::new(8192);
 
-        // 1. Newly seen album cards render crisply immediately with 0 idle wakeups (no 33ms shimmer).
+        // 1. Newly seen album cards start with active shimmer (33ms cadence) and settle cleanly.
         let mut ui = UiState::new(ThemeKind::Atelier, 1280, 800, 1.0);
         ui.connected = true;
         ui.page = Page::Albums;
         ui.albums_loaded = true;
         ui.albums = (0..6)
             .map(|i| Album {
-                id: format!("al-crisp-{i}"),
+                id: format!("al-shim-{i}"),
                 name: format!("Monolith Suite {i}"),
                 artist: "Boards of Canada".to_owned(),
                 year: Some(1998 + i as u32),
@@ -14059,38 +15258,57 @@ mod tests {
 
         let t0 = Instant::now();
         ui.build_draw_list_at(&mut text, &mut dl, None, t0);
+        assert!(ui.visible_shimmers > 0);
+        assert_eq!(ui.desired_anim_ms(), 33);
+        assert!(ui.has_active_animation());
+        let prims_shimmering = dl.prims.len();
+        assert!(prims_shimmering > 50);
+
+        // Mid-reveal (120ms): still shimmering smoothly.
+        ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(120));
+        assert!(ui.visible_shimmers > 0);
+        assert_eq!(ui.desired_anim_ms(), 33);
+
+        // Past stagger + duration (~450ms): settles cleanly to 0 shimmers & 0 ms (0.0 idle wakeups).
+        ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(460));
+        assert_eq!(ui.visible_shimmers, 0);
         assert_eq!(ui.desired_anim_ms(), 0);
         assert!(!ui.has_active_animation());
-        assert!(dl.prims.len() > 50);
 
-        // 2. Switching to loaded Artists also renders crisply immediately with 0 idle wakeups.
+        // 2. Switching to Artists clears seen_items and triggers materialize for artist rows,
+        //    then settles cleanly back to 0.
         ui.artists_loaded = true;
         ui.artists = (0..5)
             .map(|i| Artist {
-                id: format!("ar-crisp-{i}"),
+                id: format!("ar-shim-{i}"),
                 name: format!("Artist {i}"),
                 album_count: 3 + i as u32,
                 ..Artist::default()
             })
             .collect();
         ui.switch_nav(1); // Artists
-        let t1 = t0 + Duration::from_millis(100);
+        let t1 = t0 + Duration::from_millis(600);
         ui.build_draw_list_at(&mut text, &mut dl, None, t1);
+        assert!(ui.visible_shimmers > 0);
+        assert_eq!(ui.desired_anim_ms(), 33);
+
+        ui.build_draw_list_at(&mut text, &mut dl, None, t1 + Duration::from_millis(460));
+        assert_eq!(ui.visible_shimmers, 0);
         assert_eq!(ui.desired_anim_ms(), 0);
         assert!(!ui.has_active_animation());
     }
 
     #[test]
-    fn cover_loading_queues_fetch_and_loaded_cover_renders_directly_at_full_opacity() {
+    fn cover_loading_to_loaded_triggers_dissolve_and_settles_cleanly() {
         let mut ui = UiState::new(ThemeKind::Monolith, 1280, 800, 1.0);
         ui.connected = true;
         ui.page = Page::Albums;
         ui.albums_loaded = true;
         ui.albums = vec![Album {
-            id: "al-cover".to_owned(),
+            id: "al-dissolve".to_owned(),
             name: "Moon Safari".to_owned(),
             artist: "Air".to_owned(),
-            cover_art: Some("cov-direct".to_owned()),
+            cover_art: Some("cov-dissolve".to_owned()),
             ..Album::default()
         }];
 
@@ -14098,25 +15316,22 @@ mod tests {
         let mut text = TextEngine::new();
         let mut dl = DrawList::new(8192);
 
-        // Frame 1: cover not yet loaded -> queues FetchCover & renders calm placeholder (0 shimmer, 0 throbber).
+        // Frame 1: cover not yet loaded -> matrix shimmer + Braille throbber + tracked in cover_was_loading.
         let t0 = Instant::now();
         ui.build_draw_list_at(&mut text, &mut dl, Some(&mut atlas), t0);
-        assert_eq!(ui.visible_throbbers, 0);
-        assert_eq!(ui.desired_anim_ms(), 0);
-        assert!(!ui.has_active_animation());
-        assert!(
-            ui.take_actions()
-                .contains(&UiAction::FetchCover("cov-direct".to_owned()))
-        );
+        assert!(ui.visible_shimmers > 0);
+        assert!(ui.visible_throbbers > 0);
+        assert!(ui.cover_was_loading.contains("cov-dissolve"));
+        assert_eq!(ui.desired_anim_ms(), 33);
 
         // Decode a real temporary PNG into CoverAtlas so get_uv returns Some(uv).
         let tmp = std::env::temp_dir().join(format!(
-            "velplayui-cover-direct-{}.png",
+            "velplayui-dissolve-{}.png",
             std::process::id()
         ));
         let img = image::RgbaImage::from_fn(64, 64, |_, _| image::Rgba([80, 140, 220, 255]));
         img.save(&tmp).expect("save temp cover png");
-        atlas.submit_path("cov-direct".to_owned(), tmp.clone());
+        atlas.submit_path("cov-dissolve".to_owned(), tmp.clone());
 
         let mut pfd = libc::pollfd {
             fd: atlas.event_fd(),
@@ -14130,23 +15345,31 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         let _ = std::fs::remove_file(&tmp);
 
-        // Frame 2: cover is loaded -> draws KIND_IMAGE immediately at full opacity with 0 idle wakeups!
+        // Frame 2 (after card text reveal has settled): cover transitions loading -> loaded,
+        // triggering the 320ms ASCII-curtain dissolve overlay!
+        let t_loaded = t0 + Duration::from_millis(500);
+        ui.build_draw_list_at(&mut text, &mut dl, Some(&mut atlas), t_loaded);
+        assert!(!ui.cover_was_loading.contains("cov-dissolve"));
+        assert!(ui.cover_revealed_at.contains_key("cov-dissolve"));
+        assert_eq!(ui.visible_throbbers, 0);
+        assert!(ui.visible_shimmers > 0, "cover dissolve must keep shimmer active");
+        assert_eq!(ui.desired_anim_ms(), 33);
+
+        // Frame 3 (350ms after load): dissolve completes and idle wakeups drop cleanly to 0!
         ui.build_draw_list_at(
             &mut text,
             &mut dl,
             Some(&mut atlas),
-            t0 + Duration::from_millis(50),
+            t_loaded + Duration::from_millis(350),
         );
-        assert!(dl.prims.iter().any(|p| {
-            ((p.rbk >> 16) & 0xFF) == vellum::prim::KIND_IMAGE && p.color0 == 0xFFFF_FFFF
-        }));
         assert_eq!(ui.visible_throbbers, 0);
+        assert_eq!(ui.visible_shimmers, 0);
         assert_eq!(ui.desired_anim_ms(), 0);
         assert!(!ui.has_active_animation());
     }
 
     #[test]
-    fn song_change_updates_playbar_crisply_without_shimmer() {
+    fn track_handshake_triggers_on_song_change_and_settles() {
         let mut ui = UiState::new(ThemeKind::Atelier, 1280, 800, 1.0);
         ui.connected = true;
         ui.home_loaded = true;
@@ -14154,9 +15377,11 @@ mod tests {
         let mut dl = DrawList::new(8192);
 
         let t0 = Instant::now();
-        ui.build_draw_list_at(&mut text, &mut dl, None, t0);
-        assert_eq!(ui.desired_anim_ms(), 0);
+        // Settle initial boot scanline first.
+        ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(300));
+        assert_eq!(ui.visible_shimmers, 0);
 
+        // Changing status.song.id triggers playbar_handshake_at and visible_shimmers > 0.
         ui.handle_response(
             Response::Status(Box::new(Status {
                 state: PlayState::Paused,
@@ -14175,14 +15400,22 @@ mod tests {
             })),
             None,
         );
+        assert!(ui.playbar_handshake_at.is_some());
+        let hs_t0 = ui.playbar_handshake_at.unwrap();
 
-        ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(60));
+        ui.build_draw_list_at(&mut text, &mut dl, None, hs_t0 + Duration::from_millis(60));
+        assert!(ui.visible_shimmers > 0);
+        assert_eq!(ui.desired_anim_ms(), 33);
+
+        // After 400 ms handshake completes and settles cleanly to 0 shimmers / 0 ms idle.
+        ui.build_draw_list_at(&mut text, &mut dl, None, hs_t0 + Duration::from_millis(400));
+        assert_eq!(ui.visible_shimmers, 0);
+        assert!(ui.playbar_handshake_at.is_none());
         assert_eq!(ui.desired_anim_ms(), 0);
-        assert!(!ui.has_active_animation());
     }
 
     #[test]
-    fn seek_emits_action_and_toast_without_idle_shimmer() {
+    fn seek_buffer_wave_activates_on_seek_and_settles_cleanly() {
         let mut ui = UiState::new(ThemeKind::Monolith, 1280, 800, 1.0);
         ui.connected = true;
         ui.home_loaded = true;
@@ -14198,17 +15431,18 @@ mod tests {
         let mut text = TextEngine::new();
         let mut dl = DrawList::new(8192);
 
-        let t0 = Instant::now();
+        let t0 = Instant::now() + Duration::from_millis(300);
         ui.build_draw_list_at(&mut text, &mut dl, None, t0);
-        assert_eq!(ui.desired_anim_ms(), 0);
+        assert_eq!(ui.visible_shimmers, 0);
 
-        // Right arrow seeks +10s and shows "[SEEK] 00:10" toast without spinning a shimmer timer.
+        // Right arrow seeks +10s, setting seek_buffer_until and showing "[SEEK] 00:10" toast.
         ui.handle_event(WaylandEvent::Key {
             keycode: KEY_RIGHT,
             pressed: true,
             modifiers: Modifiers::default(),
             text: None,
         });
+        assert!(ui.seek_buffer_until.is_some());
         assert!(
             ui.toast
                 .as_ref()
@@ -14216,9 +15450,16 @@ mod tests {
         );
         assert!(ui.take_actions().contains(&UiAction::Seek(10.0)));
 
+        // During 550ms buffer window -> visible_shimmers > 0.
         ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(100));
+        assert!(ui.visible_shimmers > 0);
+        assert_eq!(ui.desired_anim_ms(), 33);
+
+        // Past 600ms (after seek buffer ends and toast is in steady display) -> visible_shimmers == 0!
+        ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(600));
+        assert!(ui.seek_buffer_until.is_none());
+        assert_eq!(ui.visible_shimmers, 0);
         assert_eq!(ui.desired_anim_ms(), 0);
-        assert!(!ui.has_active_animation());
     }
 
     #[test]
@@ -14355,7 +15596,40 @@ mod tests {
     }
 
     #[test]
-    fn terminal_readout_toast_displays_crisply_and_expires() {
+    fn command_bar_ex_and_jump_drawer_have_zero_shimmer() {
+        let mut ui = UiState::new(ThemeKind::Monolith, 1280, 800, 1.0);
+        ui.connected = true;
+        ui.home_loaded = true;
+        let mut text = TextEngine::new();
+        let mut dl = DrawList::new(8192);
+
+        // Settle boot scanline first.
+        let t0 = Instant::now() + Duration::from_millis(300);
+        ui.build_draw_list_at(&mut text, &mut dl, None, t0);
+        assert_eq!(ui.visible_shimmers, 0);
+        assert_eq!(ui.desired_anim_ms(), 0);
+
+        // Opening CommandBar in Jump mode + typing must NOT trigger any shimmer.
+        ui.open_cmdbar_mode(CmdBarMode::Jump, "theme");
+        ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(20));
+        assert!(ui.cmdbar_layout.drawer_rect.is_some());
+        assert!(!ui.cmdbar_layout.row_rects.is_empty());
+        assert_eq!(ui.visible_shimmers, 0);
+        assert_eq!(ui.desired_anim_ms(), 0);
+        assert!(!ui.has_active_animation());
+
+        // Opening CommandBar in Ex mode + typing must NOT trigger any shimmer either.
+        ui.open_cmdbar_mode(CmdBarMode::Ex, "th");
+        ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(40));
+        assert!(ui.cmdbar_layout.drawer_rect.is_some());
+        assert!(!ui.cmdbar_layout.row_rects.is_empty());
+        assert_eq!(ui.visible_shimmers, 0);
+        assert_eq!(ui.desired_anim_ms(), 0);
+        assert!(!ui.has_active_animation());
+    }
+
+    #[test]
+    fn terminal_readout_toast_intro_steady_and_expiry() {
         let mut ui = UiState::new(ThemeKind::Espresso, 1280, 800, 1.0);
         ui.connected = true;
         ui.home_loaded = true;
@@ -14367,46 +15641,51 @@ mod tests {
         ui.show_toast("THEME", "Atelier");
         assert!(ui.toast.is_some());
 
-        // Crisp display with 0 idle wakeups (no shimmer spin).
+        // Intro phase (0..180ms): shimmer active.
         ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(50));
+        assert!(ui.visible_shimmers > 0);
         assert!(ui.toast.is_some());
-        assert_eq!(ui.desired_anim_ms(), 0);
 
+        // Steady phase (180..2180ms): visible toast with 0 active shimmers (no 33ms spin).
         ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(500));
+        assert_eq!(ui.visible_shimmers, 0);
         assert!(ui.toast.is_some());
-        assert_eq!(ui.desired_anim_ms(), 0);
 
-        // Past 2400ms: toast expires cleanly.
+        // Fade-out phase (2180..2400ms): active shimmer for smooth alpha fade.
+        ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(2280));
+        assert!(ui.visible_shimmers > 0);
+        assert!(ui.toast.is_some());
+
+        // Past 2400ms: toast expires cleanly and shimmers return to 0.
         ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(2500));
         assert!(ui.toast.is_none());
+        assert_eq!(ui.visible_shimmers, 0);
         assert_eq!(ui.desired_anim_ms(), 0);
     }
 
     #[test]
-    fn page_switch_and_pending_page_loading_indicator_behave_cleanly() {
+    fn header_scanline_sweep_runs_on_page_switch_and_settles() {
         let mut ui = UiState::new(ThemeKind::Atelier, 1280, 800, 1.0);
         ui.connected = true;
         ui.home_loaded = true;
+        ui.artists_loaded = true;
         let mut text = TextEngine::new();
         let mut dl = DrawList::new(8192);
 
-        let t0 = Instant::now();
+        let t0 = Instant::now() + Duration::from_millis(300);
         ui.build_draw_list_at(&mut text, &mut dl, None, t0);
-        assert_eq!(ui.visible_throbbers, 0);
-        assert_eq!(ui.desired_anim_ms(), 0);
+        assert_eq!(ui.visible_shimmers, 0);
 
-        // Switching to an unloaded connected page shows the subtle page-level loading throbber (95ms).
-        ui.switch_nav(1); // Artists (not yet loaded)
-        ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(50));
-        assert_eq!(ui.visible_throbbers, 1);
-        assert_eq!(ui.desired_anim_ms(), 95);
+        ui.switch_nav(1); // Artists (empty list -> only header scanline drives shimmer)
+        let t1 = t0 + Duration::from_millis(50);
+        ui.build_draw_list_at(&mut text, &mut dl, None, t1);
+        assert!(ui.visible_shimmers > 0);
+        assert_eq!(ui.desired_anim_ms(), 33);
 
-        // Once loaded, idle wakeups drop immediately to 0 (no shimmer/scanline timer).
-        ui.artists_loaded = true;
-        ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(80));
-        assert_eq!(ui.visible_throbbers, 0);
+        // After 220 ms (> 180 ms scanline duration): settled cleanly to 0.
+        ui.build_draw_list_at(&mut text, &mut dl, None, t1 + Duration::from_millis(220));
+        assert_eq!(ui.visible_shimmers, 0);
         assert_eq!(ui.desired_anim_ms(), 0);
-        assert!(!ui.has_active_animation());
     }
 
     #[test]
@@ -14517,6 +15796,7 @@ mod tests {
         assert_eq!(ui.meter.disp_bands, [0.0; 8]);
 
         ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(500));
+        assert_eq!(ui.visible_shimmers, 0);
         assert_eq!(ui.visible_throbbers, 0);
         assert_eq!(ui.desired_anim_ms(), 0);
         assert!(!ui.has_active_animation());
@@ -14639,13 +15919,15 @@ mod tests {
         ui.status.state = PlayState::Loading;
         ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(120));
         assert!(count_scrub_glyphs(&dl, ui.scrub_rect) >= 18);
-        assert!(ui.visible_throbbers > 0);
+        assert!(ui.visible_shimmers > 0);
         assert!(ui.has_active_animation());
-        assert_eq!(ui.desired_anim_ms(), 95);
+        assert_eq!(ui.desired_anim_ms(), 33);
 
         ui.status.state = PlayState::Stopped;
+        ui.seek_buffer_until = None;
         ui.build_draw_list_at(&mut text, &mut dl, None, t0 + Duration::from_millis(200));
         assert!(count_scrub_glyphs(&dl, ui.scrub_rect) >= 18);
+        assert_eq!(ui.visible_shimmers, 0);
         assert_eq!(ui.visible_throbbers, 0);
         assert_eq!(ui.desired_anim_ms(), 0);
         assert!(!ui.has_active_animation());
